@@ -1,0 +1,10 @@
+[project]
+name = "canvas"
+
+[spaces.site.ui]
+plugin = "none"
+
+[spaces.site.document]
+title = "Canvas"
+lang = "en"
+noscript = "Canvas needs JavaScript."

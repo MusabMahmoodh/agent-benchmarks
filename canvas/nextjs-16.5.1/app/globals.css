@@ -1,0 +1,43 @@
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14px; color: #1f2430; background: #f4f5f7; }
+h1 { margin: 0 0 8px; } h2 { margin: 0 0 4px; font-size: 16px; }
+input, button, select { font: inherit; }
+input { padding: 6px 8px; border: 1px solid #c5c9d3; border-radius: 6px; background: #fff; min-width: 0; }
+button { padding: 6px 10px; border: 1px solid #b9bfcc; border-radius: 6px; background: #fff; cursor: pointer; white-space: nowrap; }
+button:hover { background: #eef1f6; } button:disabled { opacity: .5; cursor: default; }
+button.on { background: #2f6fed; border-color: #2f6fed; color: #fff; }
+.muted { color: #6b7280; } .spacer { flex: 1; }
+.error { color: #b42318; background: #fde8e6; border: 1px solid #f5b5ae; border-radius: 6px; padding: 4px 8px; }
+.center { max-width: 720px; margin: 8vh auto; padding: 0 16px; text-align: center; }
+.forms { display: flex; gap: 16px; justify-content: center; flex-wrap: wrap; text-align: left; }
+.card { display: flex; flex-direction: column; gap: 8px; background: #fff; border: 1px solid #dde0e7; border-radius: 10px; padding: 16px; width: 280px; }
+.userbar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: #fff; border-bottom: 1px solid #dde0e7; height: 44px; }
+.brand { font-weight: 700; color: #2f6fed; text-decoration: none; margin-right: 6px; } .who { font-weight: 600; }
+.home { max-width: 720px; margin: 24px auto; padding: 0 16px; }
+.row { display: flex; gap: 8px; margin: 8px 0; } .row input { flex: 1; }
+.boards { list-style: none; padding: 0; } .boards li { background: #fff; border: 1px solid #dde0e7; border-radius: 8px; padding: 10px 12px; margin: 6px 0; display: flex; justify-content: space-between; gap: 8px; }
+.boards a { color: #1f2430; font-weight: 600; text-decoration: none; } .boards a:hover { color: #2f6fed; }
+
+.boardpage { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+.toolbar { display: flex; align-items: center; gap: 6px; padding: 5px 10px; background: #fff; border-bottom: 1px solid #dde0e7; height: 42px; white-space: nowrap; overflow: hidden; }
+.toolbar input[type=text] { width: 180px; } .toolbar input[type=color] { width: 30px; height: 28px; padding: 1px; }
+.toolbar .sep { width: 1px; height: 22px; background: #dde0e7; margin: 0 2px; }
+.boardname { font-weight: 600; max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
+.status { font-size: 12px; padding: 2px 6px; border-radius: 10px; background: #e7f6ec; color: #17663a; } .status.off { background: #fde8e6; color: #b42318; }
+.canvas { position: relative; flex: 1; min-height: 500px; overflow: hidden; background: #fbfbfc; background-image: radial-gradient(#d5d8e0 1px, transparent 1px); background-size: 20px 20px; cursor: default; user-select: none; touch-action: none; }
+.canvas.tool { cursor: crosshair; }
+.world { position: absolute; left: 0; top: 0; width: 0; height: 0; }
+.shape { position: absolute; overflow: hidden; font-size: 13px; line-height: 1.25; padding: 6px; white-space: pre-wrap; overflow-wrap: anywhere; cursor: move; border: 1px solid rgba(0,0,0,.35); z-index: 2; }
+.shape.rect { border-radius: 3px; }
+.shape.ellipse { border-radius: 50%; display: flex; align-items: center; justify-content: center; text-align: center; }
+.shape.sticky { border: none; box-shadow: 1px 2px 5px rgba(0,0,0,.3); }
+.shape.frame { background: rgba(120,130,150,.06) !important; border: 2px dashed #7a8296; border-radius: 6px; z-index: 1; font-weight: 600; color: #4a5263 !important; }
+.shape.line { border: none; background: none !important; overflow: visible; padding: 0; }
+.shape.line svg { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; } .shape.line svg line { pointer-events: stroke; }
+.shape[data-selected=true] { outline: 2px solid #2f6fed; outline-offset: 1px; z-index: 3; }
+.shape.frame[data-selected=true] { z-index: 1; }
+.handle { position: absolute; width: 12px; height: 12px; margin: -6px 0 0 -6px; background: #fff; border: 2px solid #2f6fed; border-radius: 2px; cursor: nwse-resize; z-index: 5; }
+.cursor { position: absolute; z-index: 6; pointer-events: none; font-size: 11px; white-space: nowrap; transition: left .08s linear, top .08s linear; }
+.cursor::before { content: ""; display: block; width: 0; height: 0; border-left: 10px solid #e5484d; border-bottom: 10px solid transparent; }
+.cursor span { background: #e5484d; color: #fff; border-radius: 4px; padding: 1px 4px; margin-left: 8px; }
+.toast { position: absolute; left: 10px; bottom: 10px; z-index: 10; }

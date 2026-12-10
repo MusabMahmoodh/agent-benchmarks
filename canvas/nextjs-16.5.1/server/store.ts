@@ -1,0 +1,242 @@
+// Board state, persistence and live fan-out.
+//
+// Everything lives in this one process. A board's content is changed only inside synchronous functions
+// (JavaScript runs them one at a time), so the server's order of changes is a total order per board.
+// Each change is appended to the board's log file with a synchronous write *before* the request is
+// answered or the event is sent, so an acknowledged change survives the process being killed.
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import type { ServerResponse } from "node:http";
+
+export const DATA_DIR = process.env.CANVAS_DATA || path.join(process.cwd(), "data");
+const BOARD_DIR = path.join(DATA_DIR, "boards");
+const META_LOG = path.join(DATA_DIR, "meta.log");
+
+export const TYPES = new Set(["rect", "ellipse", "sticky", "line", "frame"]);
+export type Shape = { id: string; type: string; x: number; y: number; w: number; h: number; text: string; color: string; frameId: string | null; version: number };
+export type User = { id: string; username: string; salt?: string; hash?: string };
+type BoardMeta = { id: string; name: string; owner: string };
+export type Sub = { res: ServerResponse; userId: string; pending: string[] | null };
+export type Board = {
+  id: string; seq: number; shapes: Map<string, Shape>;
+  children: Map<string, Set<string>>;          // frame id -> ids of the shapes in it
+  subs: Set<Sub>;
+  tail: string[]; tailStart: number;           // the last changes as event JSON; tail[0] is change `tailStart`
+  index: [number, number][];                   // [seq, byte offset of the line after it], sparse
+  fd: number; logSize: number; snapSeq: number; lastUsed: number;
+};
+
+const TAIL_MAX = 1024;
+const SNAP_EVERY = 5000;
+const MAX_BUFFERED = 16 * 1024 * 1024;
+
+export const users = new Map<string, User>();          // by id
+export const usersByName = new Map<string, User>();
+const tokens = new Map<string, string>();              // sha256(token) -> user id
+export const boardMeta = new Map<string, BoardMeta>();
+const boardsByOwner = new Map<string, BoardMeta[]>();
+const loaded = new Map<string, Board>();
+let metaFd = -1;
+
+export const rid = (n = 12) => crypto.randomBytes(n).toString("base64url");
+const sha = (s: string) => crypto.createHash("sha256").update(s).digest("base64url");
+
+// ---------- startup ----------
+function readLines(file: string): string[] {
+  let buf: Buffer;
+  try { buf = fs.readFileSync(file); } catch { return []; }
+  const end = buf.lastIndexOf(10);
+  if (end + 1 !== buf.length) fs.truncateSync(file, end + 1);       // a torn last line: drop it
+  if (end < 0) return [];
+  return buf.toString("utf8", 0, end).split("\n");
+}
+
+export function init() {
+  fs.mkdirSync(BOARD_DIR, { recursive: true });
+  for (const line of readLines(META_LOG)) {
+    if (!line) continue;
+    let r: any; try { r = JSON.parse(line); } catch { continue; }
+    if (r.t === "user") { const u: User = { id: r.id, username: r.username, salt: r.salt, hash: r.hash }; users.set(u.id, u); usersByName.set(u.username, u); }
+    else if (r.t === "token") tokens.set(r.h, r.u);
+    else if (r.t === "board") addBoardMeta({ id: r.id, name: r.name, owner: r.owner });
+  }
+  metaFd = fs.openSync(META_LOG, "a");
+  setInterval(housekeeping, 30000).unref();
+  setInterval(heartbeat, 15000).unref();
+}
+function addBoardMeta(m: BoardMeta) {
+  boardMeta.set(m.id, m);
+  let l = boardsByOwner.get(m.owner); if (!l) boardsByOwner.set(m.owner, (l = [])); l.push(m);
+}
+const meta = (records: object[]) => { if (records.length) fs.writeSync(metaFd, records.map((r) => JSON.stringify(r) + "\n").join("")); };
+
+// ---------- users ----------
+export function addUser(username: string, salt?: string, hash?: string): User {
+  const u: User = { id: "u_" + rid(9), username, salt, hash };
+  users.set(u.id, u); usersByName.set(username, u);
+  meta([{ t: "user", id: u.id, username, salt, hash }]);
+  return u;
+}
+export function newToken(u: User): string {
+  const token = rid(24); const h = sha(token);
+  tokens.set(h, u.id); meta([{ t: "token", h, u: u.id }]);
+  return token;
+}
+export function userOfToken(token: string): User | undefined { const id = tokens.get(sha(token)); return id ? users.get(id) : undefined; }
+export function addBulkUsers(list: { username: string; token: string }[]): number {
+  const recs: object[] = []; let created = 0;
+  for (const { username, token } of list) {
+    const h = sha(token);
+    if (usersByName.has(username) || tokens.has(h)) continue;
+    const u: User = { id: "u_" + rid(9), username };
+    users.set(u.id, u); usersByName.set(username, u); tokens.set(h, u.id);
+    recs.push({ t: "user", id: u.id, username }, { t: "token", h, u: u.id }); created++;
+  }
+  meta(recs);
+  return created;
+}
+
+// ---------- boards ----------
+export function createBoard(name: string, owner: string): BoardMeta {
+  const m = { id: rid(9), name, owner };
+  addBoardMeta(m); meta([{ t: "board", ...m }]);
+  return m;
+}
+export const boardsOf = (owner: string) => boardsByOwner.get(owner) || [];
+
+const logPath = (id: string) => path.join(BOARD_DIR, id + ".log");
+const snapPath = (id: string) => path.join(BOARD_DIR, id + ".snap");
+
+function applyEvent(b: Board, ev: any) {
+  if (ev.kind === "shape") {
+    const s: Shape = ev.shape; const old = b.shapes.get(s.id);
+    if (old) { if (old.frameId !== s.frameId) { unlink(b, old); link(b, s); } Object.assign(old, s); }
+    else { b.shapes.set(s.id, s); link(b, s); }
+  } else if (ev.kind === "delete") { const old = b.shapes.get(ev.id); if (old) { unlink(b, old); b.shapes.delete(ev.id); b.children.delete(ev.id); } }
+}
+function link(b: Board, s: Shape) { if (s.frameId) { let c = b.children.get(s.frameId); if (!c) b.children.set(s.frameId, (c = new Set())); c.add(s.id); } }
+function unlink(b: Board, s: Shape) { if (s.frameId) { const c = b.children.get(s.frameId); if (c) { c.delete(s.id); if (!c.size) b.children.delete(s.frameId); } } }
+
+/** The board, read from its snapshot and log when it is not in memory. */
+export function getBoard(id: string): Board | undefined {
+  let b = loaded.get(id);
+  if (b) { b.lastUsed = Date.now(); return b; }
+  if (!boardMeta.has(id)) return undefined;
+  b = { id, seq: 0, shapes: new Map(), children: new Map(), subs: new Set(), tail: [], tailStart: 1, index: [], fd: -1, logSize: 0, snapSeq: 0, lastUsed: Date.now() };
+  const file = logPath(id);
+  let size = 0; try { size = fs.statSync(file).size; } catch {}
+  let from = 0;
+  if (size) {
+    try {
+      const snap = JSON.parse(fs.readFileSync(snapPath(id), "utf8"));
+      if (snap && snap.offset <= size && Array.isArray(snap.shapes)) {
+        for (const s of snap.shapes) { b.shapes.set(s.id, s); link(b, s); }
+        b.seq = b.snapSeq = snap.seq; from = snap.offset; b.tailStart = snap.seq + 1; b.index.push([snap.seq, snap.offset]);
+      }
+    } catch {}
+    const buf = Buffer.alloc(size - from);
+    const rfd = fs.openSync(file, "r"); fs.readSync(rfd, buf, 0, buf.length, from); fs.closeSync(rfd);
+    let pos = 0;
+    for (;;) {
+      const nl = buf.indexOf(10, pos); if (nl < 0) break;
+      const line = buf.toString("utf8", pos, nl); pos = nl + 1;
+      let ev: any; try { ev = JSON.parse(line); } catch { continue; }
+      applyEvent(b, ev); b.seq = ev.seq; b.tail.push(line);
+      if (b.seq % 512 === 0) b.index.push([b.seq, from + pos]);
+    }
+    if (from + pos !== size) fs.truncateSync(file, from + pos);     // a torn last line
+    size = from + pos;
+    trimTail(b);
+  }
+  b.logSize = size;
+  b.fd = fs.openSync(file, "a");
+  loaded.set(id, b);
+  return b;
+}
+function trimTail(b: Board) { if (b.tail.length > TAIL_MAX * 2) { const cut = b.tail.length - TAIL_MAX; b.tail = b.tail.slice(cut); b.tailStart += cut; } }
+
+function snapshot(b: Board) {
+  if (b.snapSeq === b.seq) return;
+  const tmp = snapPath(b.id) + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify({ seq: b.seq, offset: b.logSize, shapes: [...b.shapes.values()] }));
+  fs.renameSync(tmp, snapPath(b.id)); b.snapSeq = b.seq;
+}
+function housekeeping() {
+  const now = Date.now();
+  for (const b of loaded.values()) {
+    if (b.subs.size || now - b.lastUsed < 5 * 60000) continue;
+    try { if (b.seq - b.snapSeq >= 1000) snapshot(b); fs.closeSync(b.fd); } catch {}
+    loaded.delete(b.id);
+  }
+  try { fs.fsync(metaFd, () => {}); } catch {}
+}
+export function shutdown() { for (const b of loaded.values()) { try { fs.fsyncSync(b.fd); } catch {} } try { fs.fsyncSync(metaFd); } catch {} }
+
+// ---------- changes ----------
+/** Collects the changes one request makes, then stores and sends them together, in order. */
+export class Tx {
+  private lines: string[] = [];
+  constructor(public b: Board, private by: string, private opId?: string) {}
+  private tailEnd() { return `,"by":${JSON.stringify(this.by)}${this.opId !== undefined ? `,"opId":${JSON.stringify(this.opId)}` : ""},"at":${Date.now()}}`; }
+  shape(s: Shape) { this.lines.push(`{"kind":"shape","seq":${++this.b.seq},"shape":${JSON.stringify(s)}${this.tailEnd()}`); }
+  del(id: string) { this.lines.push(`{"kind":"delete","seq":${++this.b.seq},"id":${JSON.stringify(id)}${this.tailEnd()}`); }
+  commit() {
+    const b = this.b, lines = this.lines; if (!lines.length) return;
+    const data = lines.join("\n") + "\n";
+    fs.writeSync(b.fd, data);                                       // on disk (page cache) before anyone hears of it
+    let seq = b.seq - lines.length, off = b.logSize;
+    for (const l of lines) { seq++; off += Buffer.byteLength(l) + 1; if (seq % 512 === 0) b.index.push([seq, off]); b.tail.push(l); }
+    b.logSize = off; trimTail(b);
+    if (b.subs.size) send(b, lines.length === 1 ? `data: ${lines[0]}\n\n` : lines.map((l) => `data: ${l}\n\n`).join(""), null);
+    if (b.seq - b.snapSeq >= SNAP_EVERY) { try { snapshot(b); } catch {} }
+  }
+}
+
+// ---------- streams ----------
+function send(b: Board, chunk: string, exceptUser: string | null) {
+  for (const sub of b.subs) {
+    if (exceptUser !== null && sub.userId === exceptUser) continue;
+    if (sub.pending) { sub.pending.push(chunk); continue; }
+    sub.res.write(chunk);
+    if (sub.res.writableLength > MAX_BUFFERED) { b.subs.delete(sub); sub.res.destroy(); }   // a client that does not read: it will reconnect with ?since
+  }
+}
+export function sendCursor(b: Board, u: User, x: number, y: number) {
+  if (b.subs.size) send(b, `data: ${JSON.stringify({ kind: "cursor", userId: u.id, username: u.username, x, y })}\n\n`, u.id);
+}
+function heartbeat() { for (const b of loaded.values()) for (const sub of b.subs) if (!sub.pending) sub.res.write(": ping\n\n"); }
+
+/** Opens a stream: hello, then the changes after `since` (when given), then live. */
+export function subscribe(b: Board, res: ServerResponse, userId: string, since: number | null) {
+  const sub: Sub = { res, userId, pending: null };
+  const S = b.seq;
+  res.write(`data: {"kind":"hello","seq":${S}}\n\n`);
+  b.subs.add(sub);
+  res.on("close", () => { b.subs.delete(sub); b.lastUsed = Date.now(); });
+  if (since === null || since >= S) return;
+  if (since >= b.tailStart - 1) {                                    // the missed changes are in memory
+    let out = "";
+    for (let i = since + 1 - b.tailStart; i < b.tail.length; i++) { out += `data: ${b.tail[i]}\n\n`; if (out.length > 65536) { res.write(out); out = ""; } }
+    if (out) res.write(out);
+    return;
+  }
+  // older than the tail: read them from the log file; changes made meanwhile wait in `pending`
+  sub.pending = [];
+  let start = 0; for (const [q, off] of b.index) { if (q <= since) start = off; else break; }
+  const end = b.logSize;
+  const finish = () => { const p = sub.pending; sub.pending = null; if (p && !res.destroyed) for (const c of p) res.write(c); };
+  if (end <= start) return finish();
+  const rs = fs.createReadStream(logPath(b.id), { start, end: end - 1, highWaterMark: 256 * 1024 });
+  let rest = "";
+  rs.setEncoding("utf8");
+  rs.on("data", (chunk) => {
+    const text = rest + chunk; const lines = text.split("\n"); rest = lines.pop() as string;
+    let out = "";
+    for (const l of lines) { const m = /^\{"kind":"[a-z]+","seq":(\d+)/.exec(l); if (m && +m[1] > since && +m[1] <= S) out += `data: ${l}\n\n`; }
+    if (out && !res.write(out)) { rs.pause(); res.once("drain", () => rs.resume()); }
+  });
+  rs.on("end", finish);
+  rs.on("error", () => { sub.pending = null; b.subs.delete(sub); res.destroy(); });
+  res.on("close", () => rs.destroy());
+}
