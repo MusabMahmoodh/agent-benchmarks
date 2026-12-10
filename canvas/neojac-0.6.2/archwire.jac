@@ -11,10 +11,10 @@ graph spaces {
 }
 
 graph import {
-    model ++> store { Shape, User, Board }
-    model ++> logic { Shape, Board, Bad, push, sse_chunk }
-    store ++> logic { add_change, put_shape, drop_shape }
-    model ++> main { User, Board, Conn, Req, Bad, push, sse_chunk, fnum, dirty }
+    model ++> store { Shape, User, Board, Comment, shape_from }
+    model ++> logic { Shape, Board, Comment, Bad, push, sse_chunk, shape_from, iso }
+    store ++> logic { add_change, put_shape, drop_shape, shapes_at, last_version, add_comment, drop_comments }
+    model ++> main { User, Board, Conn, Req, Bad, push, sse_chunk, fnum, dirty, iso }
     store ++> main {
         flush_store,
         load_users,
@@ -26,6 +26,20 @@ graph import {
         load_board,
         list_boards,
         changes_since,
+        history,
+        shapes_at,
+        add_image,
+        load_image,
+        load_image_ids,
     }
-    logic ++> main { create_shape, bulk_create, patch_shape, delete_shape, Outcome }
+    logic ++> main {
+        create_shape,
+        bulk_create,
+        patch_shape,
+        delete_shape,
+        restore_board,
+        add_note,
+        images,
+        Outcome,
+    }
 }

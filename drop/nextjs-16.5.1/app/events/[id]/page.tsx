@@ -5,10 +5,12 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { call, explain, money } from "@/lib/client";
 import { AuthForms, Shell, useSession } from "../../Shell";
 
-type Ev = { id: number; name: string; startsAt: string; priceCents: number; holdSeconds: number; venueName?: string; counts: { available: number; held: number; sold: number } };
+type Ev = { id: number; name: string; startsAt: string; priceCents: number; holdSeconds: number; venueName?: string | null; mode?: "reserved" | "ga"; queue?: boolean; perUserLimit?: number; soldOut?: boolean; counts: { available: number; held: number; sold: number } };
 type Seat = { id: string; status: "available" | "held" | "sold"; mine?: boolean };
-type Hold = { holdId: string; seats: string[]; amountCents: number; expiresAt: string };
-type Order = { orderId: string; seats: string[]; amountCents: number };
+type Hold = { holdId: string; seats?: string[]; quantity?: number; amountCents: number; expiresAt: string };
+type Order = { orderId: string; seats?: string[]; quantity?: number; amountCents: number };
+type Place = { state: "waiting" | "admitted" | "sold_out"; position: number; retryAfterMs?: number; ahead?: number; admissionOver?: boolean };
+const what = (x: { seats?: string[]; quantity?: number }) => (x.seats && x.seats.length ? x.seats.join(", ") : `${x.quantity || 0} ticket${x.quantity === 1 ? "" : "s"}`);
 const MAX = 8;
 const BIG = 3000; // above this many seats the map shows one section at a time
 
@@ -40,6 +42,8 @@ export default function EventPage() {
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const [section, setSection] = useState("");
+  const [qty, setQty] = useState(1);
+  const [place, setPlace] = useState<Place | null | undefined>(undefined); // undefined: not asked yet, null: not in the waiting room
   const skew = useRef(0); // server clock minus browser clock, so the countdown matches the server's expiry
 
   const load = useCallback(async () => {
@@ -70,6 +74,30 @@ export default function EventPage() {
 
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 500); return () => clearInterval(t); }, []);
 
+  // waiting room: ask for our place, then again when the server says to
+  const hasQueue = !!ev?.queue;
+  useEffect(() => {
+    if (!me || !hasQueue) return;
+    let stop = false; let t: ReturnType<typeof setTimeout>;
+    const ask = async () => {
+      const r = await call<Place>("GET", `/api/events/${id}/queue`);
+      if (stop) return;
+      if (r.status === 200) setPlace(r.json); else if (r.status === 404) setPlace(null);
+      const wait = r.status === 200 && r.json.state !== "waiting" ? 5000 : Math.min(30000, Math.max(1000, (r.status === 200 && r.json.retryAfterMs) || 2000));
+      if (r.status !== 404) t = setTimeout(ask, wait);
+    };
+    ask();
+    return () => { stop = true; clearTimeout(t); };
+  }, [me, hasQueue, id, place === null]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  async function joinQueue() {
+    if (busy) return;
+    setBusy(true); setError("");
+    const r = await call<Place>("POST", `/api/events/${id}/queue`);
+    if (r.status === 201 || r.status === 200) setPlace(r.json); else setError(explain(r.json.error));
+    setBusy(false);
+  }
+
   const leftMs = hold ? Date.parse(hold.expiresAt) - (now + skew.current) : 0;
   useEffect(() => {
     if (hold && leftMs <= -1500 && !busy) { // ran out: the server frees the seats on its own
@@ -92,9 +120,10 @@ export default function EventPage() {
 
   async function reserve() {
     if (busy) return;
-    if (!selected.length) { setError("Select at least one available seat first."); return; }
+    const ga = ev?.mode === "ga";
+    if (!ga && !selected.length) { setError("Select at least one available seat first."); return; }
     setBusy(true); setError(""); setOrder(null);
-    const r = await call<Hold>("POST", `/api/events/${id}/holds`, { seats: selected });
+    const r = await call<Hold>("POST", `/api/events/${id}/holds`, ga ? { quantity: qty } : { seats: selected });
     if (r.status === 201) { setHold(r.json); setSelected([]); await loadHold(); } else setError(explain(r.json.error));
     await load();
     setBusy(false);
@@ -135,6 +164,9 @@ export default function EventPage() {
   const shownSections = big ? [sectionNames.includes(section) ? section : sectionNames[0]].filter(Boolean) : sectionNames;
   const selKey = selected.join(",");
   const secs = Math.max(0, Math.ceil(leftMs / 1000));
+  const ga = ev?.mode === "ga";
+  const soldOut = !!ev?.soldOut || place?.state === "sold_out";
+  const canBuy = !hasQueue || (place?.state === "admitted" && !place.admissionOver);
 
   return (
     <Shell me={me} logout={logout}>
@@ -148,7 +180,7 @@ export default function EventPage() {
             <h1>{ev ? ev.name : "Loading…"}</h1>
             {ev ? (
               <>
-                <div className="muted">{ev.venueName ? `${ev.venueName} · ` : ""}{new Date(ev.startsAt).toLocaleString()} · {money(ev.priceCents)} per seat</div>
+                <div className="muted">{ev.venueName ? `${ev.venueName} · ` : ""}{new Date(ev.startsAt).toLocaleString()} · {money(ev.priceCents)} per {ga ? "ticket" : "seat"}{ev.perUserLimit ? ` · at most ${ev.perUserLimit} per buyer` : ""}</div>
                 <div className="counts">
                   <span><strong>{ev.counts.available}</strong> available</span><span><strong>{ev.counts.held}</strong> held</span><span><strong>{ev.counts.sold}</strong> sold</span>
                 </div>
@@ -158,21 +190,58 @@ export default function EventPage() {
 
           <div className="error" data-testid="error" role="alert">{error}</div>
 
+          {soldOut ? <div className="card" data-testid="sold-out"><h2>Sold out</h2>Every ticket for this event has been sold.</div> : null}
+
+          {hasQueue && !soldOut ? (
+            <div className="card" data-testid="waiting-room">
+              <h2>Waiting room</h2>
+              {place === undefined ? <span className="muted">Checking your place…</span> : null}
+              {place === null ? (
+                <div className="bar">
+                  <span>This event is sold through a waiting room. Buyers are let in in the order they joined.</span>
+                  <span className="spacer" />
+                  <button data-testid="queue-join" onClick={joinQueue} disabled={busy}>Join the waiting room</button>
+                </div>
+              ) : null}
+              {place ? (
+                <div className="bar">
+                  <span>Your place: <strong data-testid="queue-position">{place.position}</strong></span>
+                  <span data-testid="queue-state" data-state={place.state}>
+                    {place.state === "waiting" ? `Waiting${place.ahead !== undefined ? ` · ${place.ahead} ahead of you` : ""}. This page updates on its own.`
+                      : place.admissionOver ? "Your time to buy is over." : "It is your turn: you can buy now."}
+                  </span>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           {order ? (
             <div className="card confirm" data-testid="order-confirmation">
               <h2>You are going!</h2>
-              Order <code>{order.orderId}</code> · seats {order.seats.join(", ")} · paid {money(order.amountCents)}
+              Order <code>{order.orderId}</code> · {order.seats && order.seats.length ? "seats " : ""}{what(order)} · paid {money(order.amountCents)}
             </div>
           ) : null}
 
           {hold ? (
             <div className="card">
-              <h2>Your seats are held</h2>
+              <h2>Your {ga ? "tickets" : "seats"} are held</h2>
               <div className="bar">
-                <span>{hold.seats.join(", ")} · <strong>{money(hold.amountCents)}</strong></span>
+                <span>{what(hold)} · <strong>{money(hold.amountCents)}</strong></span>
                 <span>Time left: <span className="timer" data-testid="hold-timer">{Math.floor(secs / 60)}:{String(secs % 60).padStart(2, "0")}</span></span>
                 <button data-testid="checkout" onClick={checkout} disabled={busy}>{busy ? "Working…" : "Pay now"}</button>
-                <button className="secondary" data-testid="release" onClick={release} disabled={busy}>Release seats</button>
+                <button className="secondary" data-testid="release" onClick={release} disabled={busy}>Release {ga ? "tickets" : "seats"}</button>
+              </div>
+            </div>
+          ) : soldOut || !canBuy ? null : ga ? (
+            <div className="card">
+              <div className="bar">
+                <label htmlFor="ga-quantity">Tickets</label>
+                <select id="ga-quantity" data-testid="ga-quantity" style={{ width: 90 }} value={qty} onChange={(e) => setQty(+e.target.value)}>
+                  {Array.from({ length: Math.min(MAX, ev?.perUserLimit || MAX) }, (_, i) => i + 1).map((n) => <option key={n} value={n}>{n}</option>)}
+                </select>
+                <span>{ev ? money(ev.priceCents * qty) : ""}</span>
+                <span className="spacer" />
+                <button data-testid="reserve" onClick={reserve} aria-disabled={busy}>Reserve {qty} ticket{qty > 1 ? "s" : ""}</button>
               </div>
             </div>
           ) : (
@@ -185,7 +254,7 @@ export default function EventPage() {
             </div>
           )}
 
-          <div className="card">
+          {ga ? null : <div className="card">
             <div className="legend">
               <span><i className="dot" style={{ background: "var(--ok)" }} />available</span><span><i className="dot" style={{ background: "var(--held)" }} />held</span>
               <span><i className="dot" style={{ background: "var(--sold)" }} />sold</span><span><i className="dot" style={{ background: "var(--mine)" }} />held by you</span>
@@ -211,7 +280,7 @@ export default function EventPage() {
                 ))}
               </div>
             )}
-          </div>
+          </div>}
         </>
       ) : null}
     </Shell>

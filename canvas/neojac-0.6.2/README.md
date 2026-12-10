@@ -11,9 +11,9 @@ browser client is a Jac browser space compiled to JavaScript.
 |---|---|
 | `jac.toml`, `archwire.jac` | The project, its two spaces (`srv`: native, `site`: browser) and the wires between modules |
 | `main.jac` | The HTTP server: one epoll loop, request parsing, routes, accounts, event streams, static files |
-| `logic.jac` | The board rules: validation, create, bulk create, patch, delete, frames, the conflict rule |
+| `logic.jac` | The board rules: validation, create, bulk create, patch, delete, frames, the conflict rule, restore, comments |
 | `store.jac` | SQLite persistence (`data/canvas.db`) |
-| `model.jac` | The types both share: `Shape`, `Board`, `User`, `Conn` |
+| `model.jac` | The types both share: `Shape`, `Comment`, `Board`, `User`, `Conn` |
 | `web/client.jac`, `web/site.css` | The page: sign-in, the board list, the board editor |
 | `impl/`, `web/impl/` | The bodies of each module's declarations (neojac's layout) |
 | `build.sh`, `stop.sh`, `/work/start.sh` | Build, stop, start |
@@ -71,6 +71,38 @@ merged into the request that is still waiting), are shown at once, and are retri
 server cannot be reached. A stream that ends is reopened with the last `seq` the page saw. Only
 shapes near the view have elements; the wheel pans the view.
 
+**Opening a board** (`GET /api/boards/:id`) answers from the shapes held in memory (or, the
+first time, from the `shapes` table), never by replaying history, so it costs the same however
+many changes the board has had. The `seq` in the answer is the last change applied before the
+answer was built, on the same thread that applies changes, so load plus stream from
+`?since=seq` is exact.
+
+**History and restore.** Each row of `changes` holds the event as it was sent plus the shape's
+id, the kind (`shape` or `delete`), who made it and when. `GET /api/boards/:id/history` reads
+those columns. `GET /api/boards/:id?at=n` takes, for each shape id, its last change at or
+before `n` (an index on `(board, shape, seq)`) and keeps those that are not deletes.
+`POST /api/boards/:id/restore {seq}` computes that same state and then makes ordinary changes
+until the board equals it: frames first, then the other shapes that differ or are missing
+(a shape that comes back keeps its id), then deletes of the shapes that did not exist then.
+A shape whose fields are already the same is not touched. A shape set back gets its current
+version plus one; a shape that comes back gets one more than the highest version it had before
+it was deleted. Nothing in `changes` is ever updated or removed. A restore to `seq` 0 empties
+the board.
+
+**Comments** are stored in their own table and held with the board in memory; a new one goes to
+the board's stream as `{"kind":"comment"}` without a `seq` (the page reloads the comments when
+its stream reconnects, since they are not replayed). Deleting a shape, by a request or by a
+restore, deletes its comments; they do not come back if the shape is restored.
+
+**Images** are stored as blobs in SQLite (`images` table) and served, without authorization, at
+`/images/<imageId>` with their own content type and `X-Content-Type-Options: nosniff`. An image
+id is 24 random hex digits; knowing it is what gives access. A shape of type `image` names any
+uploaded image by `imageId`.
+
+**Upgrading.** On start the server adds the new tables and columns to an existing `canvas.db`
+and fills the new columns of old changes from their stored events (their time is set to the
+moment of the upgrade, since it was not recorded before).
+
 ## Conflict rule
 
 Every shape has a `version` that starts at 1 and goes up by one with each change to it, and
@@ -96,6 +128,10 @@ What happens when two clients change the same shape at once:
   distance, and deleting a frame sets the `frameId` of its shapes to `null`; each such shape is
   a change of its own (its own `seq`, its version plus one), made in the same step as the
   frame's change, so no other request can see or make a state in between.
+- **Restore** is a series of ordinary changes made in one step on the server's one thread, so
+  no other request lands in the middle of it; edits that arrive after it apply on top of the
+  restored board like any other edit, and every client sees the restore as events in `seq`
+  order.
 - **Create and delete.** A create with an `id` that is already on the board changes nothing and
   answers with the shape as it is, so a repeated create is harmless. A change to a shape that
   has been deleted is answered 404.

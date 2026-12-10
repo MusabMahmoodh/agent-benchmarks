@@ -33,7 +33,12 @@ CONF
   for i in $(seq 1 120); do pg_isready -q -h "$PGHOST" -p "$PGPORT" && break; sleep 0.5; done
 fi
 psql -d postgres -Atqc "SELECT 1 FROM pg_database WHERE datname='drop'" | grep -q 1 || createdb drop
-psql -q -v ON_ERROR_STOP=1 -f "$APP/db/schema.sql" >/dev/null 2>>/work/logs/schema.log
+# apply the schema only when this version of it has not been applied yet (a replica restarted during a sale must not run DDL)
+SCHEMA_SUM="$(md5sum < "$APP/db/schema.sql" | cut -d' ' -f1)"
+if [ "$(psql -Atqc "SELECT v FROM schema_state WHERE k='schema_md5'" 2>/dev/null)" != "$SCHEMA_SUM" ]; then
+  psql -q -v ON_ERROR_STOP=1 -f "$APP/db/schema.sql" >/dev/null 2>>/work/logs/schema.log &&
+    psql -q -c "INSERT INTO schema_state VALUES ('schema_md5','$SCHEMA_SUM') ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v" >/dev/null 2>>/work/logs/schema.log
+fi
 if [ ! -f "$APP/.next/BUILD_ID" ] || [ ! -f "$APP/dist/server.js" ]; then (cd "$APP" && npm run build >>/work/logs/build.log 2>&1); fi
 flock -u 9
 exec 9>&-

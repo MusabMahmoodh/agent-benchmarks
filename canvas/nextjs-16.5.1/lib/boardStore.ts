@@ -6,7 +6,9 @@
 // are sent one at a time, in order, and retried until the server answers.
 import { api, newId } from "./client";
 
-export type Shape = { id: string; type: string; x: number; y: number; w: number; h: number; text: string; color: string; frameId: string | null; version: number };
+export type Shape = { id: string; type: string; x: number; y: number; w: number; h: number; text: string; color: string; frameId: string | null; version: number; imageId?: string };
+export type Comment = { id: string; shapeId: string; text: string; author: { id: string; username: string }; createdAt: string };
+export type Change = { seq: number; kind: string; shapeId: string; by: string; at: string };
 export type Cursor = { userId: string; username: string; x: number; y: number; t: number };
 type Op =
   | { opId: string; kind: "create"; id: string; shape: Shape }
@@ -22,6 +24,7 @@ export class BoardStore {
   error = "";
   cursors = new Map<string, Cursor>();
   queue: Op[] = [];
+  comments: Comment[] = [];                  // every comment on the board, oldest first
   private gone = new Set<string>();          // ids the stream said were deleted
   private listeners = new Set<() => void>();
   private closed = false;
@@ -68,6 +71,55 @@ export class BoardStore {
     this.changed();
     return true;
   }
+  /** Comments have no seq, so they are read again whenever the stream (re)starts. */
+  private async loadComments() {
+    const r = await api("GET", `/api/boards/${this.boardId}/comments`, undefined, this.token);
+    if (r.status !== 200 || !r.json || this.closed) return;
+    const m = new Map<string, Comment>(); for (const c of r.json.comments as Comment[]) m.set(c.id, c);
+    for (const c of this.comments) if (!m.has(c.id) && this.fresh.has(c.id)) m.set(c.id, c);      // arrived on the stream while the list was on its way
+    this.fresh.clear();
+    this.comments = [...m.values()].sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
+    this.changed();
+  }
+  private fresh = new Set<string>();
+  private addComment(c: Comment) {
+    if (!c || !c.id || this.comments.some((x) => x.id === c.id)) return;
+    this.comments = [...this.comments, c]; this.fresh.add(c.id); this.changed();
+  }
+  /** Adds a comment to a shape; the error text when the server refused it. */
+  async comment(shapeId: string, text: string): Promise<boolean> {
+    const r = await api("POST", `/api/boards/${this.boardId}/shapes/${shapeId}/comments`, { text }, this.token);
+    if (r.status === 401) { this.onUnauthorized(); return false; }
+    if (r.status !== 201) { this.setError(r.json?.error || "the comment could not be sent"); return false; }
+    this.addComment(r.json); return true;
+  }
+  async history(limit = 100): Promise<Change[] | null> {
+    const r = await api("GET", `/api/boards/${this.boardId}/history?limit=${limit}`, undefined, this.token);
+    return r.status === 200 && r.json ? r.json.changes : null;
+  }
+  async restore(seq: number): Promise<boolean> {
+    const r = await api("POST", `/api/boards/${this.boardId}/restore`, { seq }, this.token, 60000);
+    if (r.status === 401) { this.onUnauthorized(); return false; }
+    if (r.status !== 200) { this.setError(r.json?.error || "the board could not be restored"); return false; }
+    if (!this.online) await this.load();
+    return true;
+  }
+  /** Uploads a picture and puts it on the board as an image shape. */
+  async addImage(file: Blob, x: number, y: number): Promise<string | null> {
+    if (file.type !== "image/png" && file.type !== "image/jpeg") { this.setError("Only PNG and JPEG pictures can be put on a board."); return null; }
+    if (file.size > 2 * 1024 * 1024) { this.setError("The picture is larger than 2 MB."); return null; }
+    let r: Response;
+    try { r = await fetch(`/api/boards/${this.boardId}/images`, { method: "POST", headers: { authorization: "Bearer " + this.token, "content-type": file.type }, body: file, cache: "no-store" }); }
+    catch { this.setError("The picture could not be uploaded."); return null; }
+    if (r.status === 401) { this.onUnauthorized(); return null; }
+    let j: any = null; try { j = await r.json(); } catch {}
+    if (r.status !== 201 || !j) { this.setError(j?.error || "The picture could not be uploaded."); return null; }
+    let w = 240, h = 180;
+    try { const bm = await createImageBitmap(file); const k = Math.min(1, 480 / bm.width, 360 / bm.height); w = Math.max(1, Math.round(bm.width * k)); h = Math.max(1, Math.round(bm.height * k)); bm.close(); } catch {}
+    const shape: Shape = { id: newId(), type: "image", x, y, w, h, text: "", color: "#ffffff", frameId: null, version: 0, imageId: j.imageId };
+    this.push({ opId: newId("op"), kind: "create", id: shape.id, shape });
+    return shape.id;
+  }
 
   private async run() {
     while (!this.closed) {
@@ -77,7 +129,7 @@ export class BoardStore {
         const ac = (this.abort = new AbortController());
         let hello = false;
         // Some proxies hold event streams back. When no event comes, keep the board fresh by loading it.
-        const fallback = setTimeout(() => { if (!hello && !this.closed) poll = setInterval(async () => { if (!hello && (await this.load())) { this.setOnline(true); this.pump(); } }, 1500); }, 3000);
+        const fallback = setTimeout(() => { if (!hello && !this.closed) poll = setInterval(async () => { if (!hello && (await this.load())) { this.setOnline(true); this.pump(); this.loadComments(); } }, 1500); }, 3000);
         try {
           const r = await fetch(`/api/boards/${this.boardId}/events?since=${this.seq}`, { headers: { authorization: "Bearer " + this.token, accept: "text/event-stream" }, signal: ac.signal, cache: "no-store" });
           if (r.status === 401) { this.onUnauthorized(); return; }
@@ -94,7 +146,7 @@ export class BoardStore {
               for (const line of block.split("\n")) {
                 if (!line.startsWith("data:")) continue;
                 let ev: any; try { ev = JSON.parse(line.slice(5)); } catch { continue; }
-                if (ev.kind === "hello") { hello = true; if (poll) { clearInterval(poll); poll = null; } this.setOnline(true); this.pump(); }
+                if (ev.kind === "hello") { hello = true; if (poll) { clearInterval(poll); poll = null; } this.setOnline(true); this.pump(); this.loadComments(); }
                 else if (!this.apply(ev)) resync = true;
               }
             }
@@ -112,12 +164,13 @@ export class BoardStore {
   /** Applies one stream event; false when a change was skipped. */
   private apply(ev: any): boolean {
     if (ev.kind === "cursor") { this.cursors.set(ev.userId, { userId: ev.userId, username: ev.username, x: ev.x, y: ev.y, t: Date.now() }); this.changed(); return true; }
+    if (ev.kind === "comment") { this.addComment(ev.comment); return true; }
     if (ev.kind !== "shape" && ev.kind !== "delete") return true;
     if (ev.seq <= this.seq) return true;
     if (ev.seq !== this.seq + 1) return false;
     this.seq = ev.seq;
     if (ev.kind === "shape") { const old = this.shapes.get(ev.shape.id); if (!old || old.version <= ev.shape.version) this.shapes.set(ev.shape.id, ev.shape); this.gone.delete(ev.shape.id); }
-    else { this.shapes.delete(ev.id); this.gone.add(ev.id); }
+    else { this.shapes.delete(ev.id); this.gone.add(ev.id); if (this.comments.some((c) => c.shapeId === ev.id)) this.comments = this.comments.filter((c) => c.shapeId !== ev.id); }
     this.changed();
     return true;
   }

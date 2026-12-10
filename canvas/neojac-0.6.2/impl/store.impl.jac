@@ -25,7 +25,51 @@ impl open_db -> sqlite3.Connection {
         "CREATE TABLE IF NOT EXISTS changes (board TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT "
         "NOT NULL, PRIMARY KEY (board, seq)) WITHOUT ROWID",
     );
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS comments (board TEXT NOT NULL, n INTEGER PRIMARY KEY "
+        "AUTOINCREMENT, id TEXT NOT NULL, shape TEXT NOT NULL, data TEXT NOT NULL)",
+    );
+    conn.execute("CREATE INDEX IF NOT EXISTS comments_board ON comments (board, n)");
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS images (id TEXT PRIMARY KEY, board TEXT NOT NULL, ctype TEXT "
+        "NOT NULL, data BLOB NOT NULL)",
+    );
+    migrate(conn);
     return conn;
+}
+
+impl migrate(conn: sqlite3.Connection) {
+    cols = [row[1] for row in conn.execute("PRAGMA table_info(changes)").fetchall()];
+    if "sid" not in cols {
+        conn.execute("BEGIN");
+        conn.execute("ALTER TABLE changes ADD COLUMN sid TEXT");
+        conn.execute("ALTER TABLE changes ADD COLUMN kind TEXT");
+        conn.execute("ALTER TABLE changes ADD COLUMN by TEXT");
+        conn.execute("ALTER TABLE changes ADD COLUMN at REAL");
+        conn.execute("COMMIT");
+    }
+    stamp = time.time();
+    while True {
+        rows = conn.execute(
+            "SELECT board, seq, data FROM changes WHERE sid IS NULL LIMIT 5000"
+        ).fetchall();
+        if not rows {
+            break;
+        }
+        conn.execute("BEGIN");
+        for row in rows {
+            d: any = json.loads(row[2]);
+            kind: str = d["kind"];
+            sid: str = d["id"] if kind == "delete" else d["shape"]["id"];
+            who: any = d.get("by");
+            conn.execute(
+                "UPDATE changes SET sid = ?, kind = ?, by = ?, at = ? WHERE board = ? AND seq = ?",
+                [sid, kind, who if isinstance(who, str) else "", stamp, row[0], row[1]],
+            );
+        }
+        conn.execute("COMMIT");
+    }
+    conn.execute("CREATE INDEX IF NOT EXISTS changes_sid ON changes (board, sid, seq)");
 }
 
 impl flush_store {
@@ -52,8 +96,82 @@ impl flush_store {
     shape_ops.clear();
 }
 
-impl add_change(board: str, seq: int, data: str) {
-    queue.append(("INSERT INTO changes (board, seq, data) VALUES (?, ?, ?)", [board, seq, data]));
+impl add_change(board: str, seq: int, data: str, sid: str, kind: str, who: str) {
+    queue.append((
+        "INSERT INTO changes (board, seq, data, sid, kind, by, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [board, seq, data, sid, kind, who, time.time()],
+    ));
+}
+
+impl history(bid: str, limit: int, before: int) -> list[tuple[int, str, str, str, float]] {
+    flush_store();
+    rows = db.execute(
+        "SELECT seq, kind, sid, by, at FROM changes WHERE board = ? AND seq < ? ORDER BY seq DESC "
+        "LIMIT ?",
+        [bid, before, limit],
+    ).fetchall();
+    return [(row[0], row[1], row[2], row[3] or "", float(row[4] or 0.0)) for row in rows];
+}
+
+impl shapes_at(bid: str, seq: int) -> list[str] {
+    flush_store();
+    rows = db.execute(
+        "SELECT data FROM changes WHERE board = ?1 AND seq IN (SELECT max(seq) FROM changes WHERE "
+        "board = ?1 AND seq <= ?2 GROUP BY sid) AND kind = 'shape' ORDER BY seq",
+        [bid, seq],
+    ).fetchall();
+    found: list[str] = [];
+    for row in rows {
+        data: str = row[0];
+        a = data.find('"shape":');
+        z = data.find(',"by":');
+        found.append(data[a + 8:z]);
+    }
+    return found;
+}
+
+impl last_version(bid: str, sid: str) -> int {
+    flush_store();
+    row = db.execute(
+        "SELECT data FROM changes WHERE board = ? AND sid = ? AND kind = 'shape' ORDER BY seq "
+        "DESC LIMIT 1",
+        [bid, sid],
+    ).fetchone();
+    if row is None {
+        return 0;
+    }
+    d: any = json.loads(row[0]);
+    return int(d["shape"]["version"]);
+}
+
+impl add_comment(bid: str, c: Comment, at: float) {
+    queue.append((
+        "INSERT INTO comments (board, id, shape, data) VALUES (?, ?, ?, ?)",
+        [bid, c.id, c.shape, c.js],
+    ));
+}
+
+impl drop_comments(bid: str, sid: str) {
+    queue.append(("DELETE FROM comments WHERE board = ? AND shape = ?", [bid, sid]));
+}
+
+impl add_image(iid: str, bid: str, ctype: str, data: bytes) {
+    queue.append((
+        "INSERT INTO images (id, board, ctype, data) VALUES (?, ?, ?, ?)", [iid, bid, ctype, data]
+    ));
+}
+
+impl load_image(iid: str) -> tuple[str, bytes] | None {
+    flush_store();
+    row = db.execute("SELECT ctype, data FROM images WHERE id = ?", [iid]).fetchone();
+    if row is None {
+        return None;
+    }
+    return (row[0], bytes(row[1]));
+}
+
+impl load_image_ids -> list[str] {
+    return [row[0] for row in db.execute("SELECT id FROM images").fetchall()];
 }
 
 impl put_shape(board: str, s: Shape) {
@@ -120,23 +238,13 @@ impl load_board(bid: str) -> Board | None {
     for srow in db.execute(
         "SELECT ord, data FROM shapes WHERE board = ? ORDER BY ord", [bid]
     ).fetchall() {
-        d: any = json.loads(srow[1]);
-        fr: any = d["frameId"];
-        s = Shape(
-            id=d["id"],
-            kind=d["type"],
-            x=float(d["x"]),
-            y=float(d["y"]),
-            w=float(d["w"]),
-            h=float(d["h"]),
-            text=d["text"],
-            color=d["color"],
-            frame=fr if isinstance(fr, str) else "",
-            version=int(d["version"]),
-            ord=srow[0],
-            js=srow[1],
-        );
+        s = shape_from(json.loads(srow[1]), srow[0], srow[1]);
         b.shapes[s.id] = s;
+    }
+    for crow in db.execute(
+        "SELECT id, shape, data FROM comments WHERE board = ? ORDER BY n", [bid]
+    ).fetchall() {
+        b.comments.append(Comment(id=crow[0], shape=crow[1], js=crow[2]));
     }
     return b;
 }

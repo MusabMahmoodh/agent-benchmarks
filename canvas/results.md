@@ -1,4 +1,4 @@
-# Canvas: results through milestone 1
+# Canvas: results through milestone 2
 
 Canvas is a shared whiteboard under colliding edits (realtime fan-out to every open client). One headless agent session per milestone and stack (claude-fable-5-2, default effort, 150-minute limit), each continuing the app the previous milestone left. Every number is measured by the harness from outside the agent. Cost is Claude Code's own API-equivalent estimate in USD; nothing was billed (the sessions ran on a subscription).
 
@@ -15,3 +15,17 @@ Canvas is a shared whiteboard under colliding edits (realtime fan-out to every o
 | Checks, through the public URL | 4/4 | 4/4 |
 | Restart proof | 3/3 | 3/3 |
 | Lines of code | 1,161 | 2,964 |
+
+## Milestone 2
+
+| | `nextjs-16.5.1` | `neojac-0.6.2` |
+|---|---|---|
+| Outcome | finished | finished |
+| Wall minutes | 14.1 | 14.2 |
+| Minutes to the first whole-suite pass | 6.8 | 7.3 |
+| Cost (USD) | 3.07 | 3.36 |
+| Output tokens | 31,576 | 35,253 |
+| Checks, local | 35/35 | 35/35 |
+| Checks, through the public URL | 4/4 | 4/4 |
+| Restart proof | 4/4 | 4/4 |
+| Lines of code | 1,516 | 3,904 |

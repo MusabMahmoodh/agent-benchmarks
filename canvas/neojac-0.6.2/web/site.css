@@ -38,3 +38,17 @@ input { border: 1px solid #c3c7d0; border-radius: 6px; padding: 4px 8px; }
 .peer { position: absolute; z-index: 6; pointer-events: none; display: flex; align-items: flex-start; gap: 2px; transition: left 0.08s linear, top 0.08s linear; }
 .peer .dot { width: 10px; height: 10px; border-radius: 0 50% 50% 50%; background: #e5484d; border: 1px solid #fff; }
 .peer .tag { margin: 8px 0 0 0; background: #e5484d; color: #fff; font-size: 11px; padding: 1px 5px; border-radius: 4px; }
+.main { display: flex; flex: 1 1 auto; min-height: 0; }
+.side { flex: 0 0 260px; width: 260px; display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; background: #fff; border-left: 1px solid #d5d8de; overflow: hidden; }
+.side h3 { margin: 6px 0 0; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: #6b7280; }
+.side input { width: 100%; min-width: 0; }
+.side .row { display: flex; gap: 6px; }
+.side .row input { flex: 1 1 auto; }
+.notes { flex: 0 1 auto; max-height: 30%; min-height: 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.note { flex: 0 0 auto; background: #f4f5f7; border-radius: 6px; padding: 5px 8px; word-break: break-word; white-space: pre-wrap; }
+.note::before { content: attr(data-author) ": "; font-weight: 600; color: #4b5563; }
+.history { flex: 1 1 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.hist { flex: 0 0 auto; text-align: left; border: 1px solid transparent; background: none; border-radius: 4px; padding: 3px 6px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hist.on { background: #2f6fed; color: #fff; }
+.shape.image { padding: 0; background: #fff; }
+.shape.image img { position: absolute; left: 0; top: 0; width: 100%; height: 100%; object-fit: fill; pointer-events: none; user-select: none; }

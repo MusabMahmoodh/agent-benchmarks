@@ -1,9 +1,9 @@
 // The whole HTTP API, independent of the web framework: (method, path, headers, body) -> { status, body }.
 import crypto from "node:crypto";
-import { q } from "./db";
+import { pool, q } from "./db";
 import { whoIs, sha, newToken, hashPassword, verifyPassword, revokeToken, type Who } from "./auth";
-import { getEvent, getVenue, makeVenue, rowToEvent, seatId, seatIds, seatNo, type Section } from "./venue";
-import { checkout } from "./checkout";
+import { getEvent, getVenue, makeVenue, rowToEvent, seatId, seatIds, seatNo, EVENT_COLS, type Event, type Section } from "./venue";
+import { checkout, ORDER_SQL, toOrder, type Order } from "./checkout";
 
 export type Reply = { status: number; body?: unknown; raw?: string; setToken?: string | null };
 export type Req = { method: string; path: string[]; query: URLSearchParams; bearer: string | null; cookieToken: string | null; body: () => Promise<unknown> };
@@ -56,9 +56,11 @@ async function route(req: Req): Promise<Reply> {
   if (is("GET", "events", null, "seats")) return eventSeats(idNum(p[1]), w);
 
   // everything below acts for a buyer
-  const known = is("POST", "events", null, "holds") || is("GET", "holds", null) || is("DELETE", "holds", null) || is("POST", "holds", null, "checkout") || is("GET", "me", "orders") || is("GET", "me", "holds");
+  const known = is("POST", "events", null, "queue") || is("GET", "events", null, "queue") || is("POST", "events", null, "holds") || is("GET", "holds", null) || is("DELETE", "holds", null) || is("POST", "holds", null, "checkout") || is("GET", "me", "orders") || is("GET", "me", "holds");
   if (!known) fail(404, "not_found");
   const user = w.admin ? fail(403, "buyers_only") : w.user!;
+  if (is("POST", "events", null, "queue")) return joinQueue(idNum(p[1]), user.id);
+  if (is("GET", "events", null, "queue")) return queueState(idNum(p[1]), user.id, 200);
   if (is("POST", "events", null, "holds")) return createHold(idNum(p[1]), user.id, obj(await req.body()));
   if (is("GET", "holds", null)) return getHold(p[1], user.id);
   if (is("DELETE", "holds", null)) return releaseHold(p[1], user.id);
@@ -139,36 +141,80 @@ async function adminVenue(b: Record<string, unknown>): Promise<Reply> {
 
 async function adminEvent(b: Record<string, unknown>): Promise<Reply> {
   const { venueId, name, startsAt, priceCents } = b;
-  const holdSeconds = b.holdSeconds === undefined || b.holdSeconds === null ? 300 : b.holdSeconds;
+  const opt = (k: string, dflt: number, min: number, max: number): number => {
+    const x = b[k] === undefined || b[k] === null ? dflt : b[k];
+    return isInt(x) && x >= min && x <= max ? x : fail(400, "invalid_" + k.replace(/[A-Z]/g, (c) => "_" + c.toLowerCase()));
+  };
+  const holdSeconds = opt("holdSeconds", 300, 1, 86400);
+  const mode = b.mode === undefined || b.mode === null ? "reserved" : b.mode;
+  if (mode !== "reserved" && mode !== "ga") fail(400, "invalid_mode");
+  const ga = mode === "ga";
+  const queue = b.queue === undefined || b.queue === null ? false : b.queue;
+  if (typeof queue !== "boolean") fail(400, "invalid_queue");
+  const perUserLimit = opt("perUserLimit", 8, 1, 1_000_000);
+  const admitBatchSize = opt("admitBatchSize", 100, 1, 1_000_000);
+  const admitIntervalMs = opt("admitIntervalMs", 1000, 10, 86_400_000);
+  const admissionSeconds = opt("admissionSeconds", 600, 1, 31_536_000);
   if (typeof name !== "string" || !name.trim() || name.length > 200) fail(400, "invalid_name");
-  if (!isInt(venueId) || venueId < 1 || venueId > 2147483647) fail(400, "invalid_venue");
   const when = typeof startsAt === "string" ? Date.parse(startsAt) : NaN;
   if (!Number.isFinite(when)) fail(400, "invalid_starts_at");
   if (!isInt(priceCents) || priceCents < 0 || priceCents > 100_000_000) fail(400, "invalid_price");
-  if (!isInt(holdSeconds) || holdSeconds < 1 || holdSeconds > 86400) fail(400, "invalid_hold_seconds");
-  if (!(await getVenue(venueId as number))) fail(404, "unknown_venue");
-  const r = await q("INSERT INTO events (venue_id, name, starts_at, price_cents, hold_seconds) VALUES ($1,$2,$3,$4,$5) RETURNING id",
-    [venueId, name, new Date(when).toISOString(), priceCents, holdSeconds]);
-  return { status: 201, body: { id: r.rows[0].id } };
+  let stock: number | null = null, capacity: number, venue: number | null = null;
+  if (venueId !== undefined && venueId !== null || !ga) {
+    if (!isInt(venueId) || venueId < 1 || venueId > 2147483647) fail(400, "invalid_venue");
+    const v = (await getVenue(venueId as number)) || fail(404, "unknown_venue");
+    venue = v.id; capacity = v.seatCount;
+  }
+  if (ga) {
+    if (!isInt(b.stock) || b.stock < 0 || b.stock > 100_000_000) fail(400, "invalid_stock");
+    stock = b.stock as number; capacity = stock;
+  }
+  // the event, its counters and (for a waiting room) its queue state and place sequence appear together or not at all
+  const c = await pool().connect();
+  try {
+    await c.query("BEGIN");
+    const r = await c.query(
+      `INSERT INTO events (venue_id, name, starts_at, price_cents, hold_seconds, mode, stock, per_user_limit, queue, admit_batch_size, admit_interval_ms, admission_seconds)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
+      [venue, name, new Date(when).toISOString(), priceCents, holdSeconds, mode, stock, perUserLimit, queue, admitBatchSize, admitIntervalMs, admissionSeconds]);
+    const id = r.rows[0].id as number;
+    await c.query("INSERT INTO event_counters (event_id, capacity) VALUES ($1, $2)", [id, capacity!]);
+    if (queue) {
+      await c.query(`CREATE SEQUENCE queue_pos_${id} AS bigint`);
+      await c.query("INSERT INTO event_queue (event_id) VALUES ($1)", [id]);
+    }
+    await c.query("COMMIT");
+    return { status: 201, body: { id } };
+  } catch (e) {
+    try { await c.query("ROLLBACK"); } catch {}
+    throw e;
+  } finally { c.release(); }
 }
 
 // ---------------- events ----------------
 async function listEvents(): Promise<Reply> {
-  const r = await q("SELECT id, venue_id, name, starts_at, price_cents, hold_seconds FROM events ORDER BY id DESC LIMIT 5000");
-  return { status: 200, body: { events: r.rows.map(rowToEvent).map((e) => ({ id: e.id, name: e.name, startsAt: e.startsAt, priceCents: e.priceCents })) } };
+  const r = await q(`SELECT ${EVENT_COLS} FROM events ORDER BY id DESC LIMIT 5000`);
+  return { status: 200, body: { events: r.rows.map(rowToEvent).map((e) => ({ id: e.id, name: e.name, startsAt: e.startsAt, priceCents: e.priceCents, mode: e.mode, queue: e.queue })) } };
 }
+
+// An event that is sold out stays sold out (nothing un-sells a ticket), so a replica may remember it; "not sold out" is always asked.
+const soldOutEvents = new Set<number>();
 
 async function eventInfo(id: number): Promise<Reply> {
   const e = (await getEvent(id)) || fail(404, "not_found");
-  const v = (await getVenue(e.venueId))!;
-  const r = await q("SELECT count(*) FILTER (WHERE sold)::int AS sold, count(*) FILTER (WHERE NOT sold)::int AS held FROM seat_claims WHERE event_id = $1", [id]);
-  const { sold, held } = r.rows[0];
-  return { status: 200, body: { ...e, venueName: v.name, seatCount: v.seatCount, counts: { available: v.seatCount - sold - held, held, sold } } };
+  const v = e.venueId === null ? null : await getVenue(e.venueId);
+  const k = (await q("SELECT capacity, held, sold FROM event_counters WHERE event_id = $1", [id])).rows[0] as { capacity: number; held: number; sold: number };
+  let held = k.held;
+  if (e.mode === "reserved") held = (await q("SELECT count(*)::int AS held FROM seat_claims WHERE event_id = $1 AND NOT sold", [id])).rows[0].held;
+  // the two reads are not one snapshot: never show more than there is
+  const available = Math.max(0, k.capacity - k.sold - held);
+  return { status: 200, body: { ...e, venueName: v ? v.name : null, seatCount: e.mode === "ga" ? 0 : k.capacity, soldOut: k.sold >= k.capacity, counts: { available, held: Math.min(held, k.capacity - k.sold), sold: k.sold } } };
 }
 
 async function eventSeats(id: number, w: Who): Promise<Reply> {
   const e = (await getEvent(id)) || fail(404, "not_found");
-  const v = (await getVenue(e.venueId))!;
+  if (e.mode === "ga") return { status: 200, body: { seats: [] } };
+  const v = (await getVenue(e.venueId!))!;
   const r = await q({ text: "SELECT seat_no, sold, user_id FROM seat_claims WHERE event_id = $1", values: [id], rowMode: "array" } as never);
   const st = new Uint8Array(v.seatCount); // 0 available, 1 held, 2 sold, 3 held by the caller
   const me = w.admin ? null : String(w.user!.id);
@@ -183,41 +229,83 @@ async function eventSeats(id: number, w: Who): Promise<Reply> {
 // ---------------- holds ----------------
 async function createHold(eventId: number, userId: number, b: Record<string, unknown>): Promise<Reply> {
   const e = (await getEvent(eventId)) || fail(404, "not_found");
-  const v = (await getVenue(e.venueId))!;
-  const seats = b.seats;
-  if (!Array.isArray(seats) || seats.length < 1 || seats.length > MAX_SEATS_PER_HOLD) fail(400, "invalid_seats");
-  const nos = (seats as unknown[]).map((s) => seatNo(v, s));
-  if (nos.some((n) => n < 0)) fail(400, "unknown_seat");
-  if (new Set(nos).size !== nos.length) fail(400, "duplicate_seat");
-  const sorted = [...nos].sort((a, c) => a - c);
+  const ga = e.mode === "ga";
+  let sorted: number[] = [], qty: number, seats: string[] | null = null;
+  if (ga) {
+    if (!isInt(b.quantity) || b.quantity < 1 || b.quantity > MAX_SEATS_PER_HOLD) fail(400, "invalid_quantity");
+    qty = b.quantity as number;
+  } else {
+    const v = (await getVenue(e.venueId!))!;
+    if (!Array.isArray(b.seats) || b.seats.length < 1 || b.seats.length > MAX_SEATS_PER_HOLD) fail(400, "invalid_seats");
+    seats = (b.seats as string[]).slice();
+    const nos = seats.map((s) => seatNo(v, s));
+    if (nos.some((n) => n < 0)) fail(400, "unknown_seat");
+    if (new Set(nos).size !== nos.length) fail(400, "duplicate_seat");
+    sorted = [...nos].sort((a, c) => a - c);
+    qty = nos.length;
+  }
+  if (soldOutEvents.has(eventId)) fail(409, "sold_out");
   const holdId = "hold_" + crypto.randomBytes(12).toString("hex");
-  const amount = e.priceCents * nos.length;
-  let exp: Date | null = null;
+  const amount = e.priceCents * qty;
+  let res: { code: string; exp: Date | null };
   for (let attempt = 0; ; attempt++) {
     try {
-      exp = (await q("SELECT create_hold($1,$2,$3,$4::int[],$5,$6) AS exp", [holdId, userId, eventId, sorted, amount, e.holdSeconds])).rows[0].exp;
+      res = (await q("SELECT code, exp FROM create_hold($1,$2,$3,$4,$5::int[],$6,$7,$8,$9,$10,$11)",
+        [holdId, userId, eventId, ga, sorted, qty, amount, e.holdSeconds, e.perUserLimit, e.queue, e.admissionSeconds])).rows[0];
       break;
     } catch (err) {
       const code = (err as { code?: string }).code;
-      if (code === "DR409") break; // lost the race for a seat: the statement was rolled back
       if ((code === "40P01" || code === "40001") && attempt < 3) continue; // deadlock/serialization: nothing was kept, try again
       throw err;
     }
   }
-  if (!exp) fail(409, "unavailable");
-  return { status: 201, body: { holdId, eventId, seats: (seats as string[]).slice(), amountCents: amount, expiresAt: new Date(exp!).toISOString() } };
+  if (res.code === "sold_out") { soldOutEvents.add(eventId); fail(409, "sold_out"); }
+  if (res.code === "not_admitted") fail(403, "not_admitted");
+  if (res.code !== "ok") fail(409, res.code); // unavailable, limit_exceeded
+  return { status: 201, body: { holdId, eventId, ...(ga ? { quantity: qty } : { seats }), amountCents: amount, expiresAt: new Date(res.exp!).toISOString() } };
 }
 
-type HoldRow = { id: string; event_id: number; seats: number[]; amount_cents: number; status: string; expires_at: Date; live: boolean; order_id: string | null };
-const HOLD_COLS = `h.id, h.event_id, h.seats, h.amount_cents, h.status, h.expires_at,
+// ---------------- waiting room ----------------
+async function joinQueue(eventId: number, userId: number): Promise<Reply> {
+  const e = (await getEvent(eventId)) || fail(404, "not_found");
+  if (!e.queue) fail(409, "no_queue");
+  await q("SELECT join_queue($1, $2)", [eventId, userId]);
+  return queueState(eventId, userId, 201, e);
+}
+
+async function queueState(eventId: number, userId: number, status: number, ev?: Event): Promise<Reply> {
+  const e = ev || (await getEvent(eventId)) || fail(404, "not_found");
+  if (!e.queue) fail(404, "not_found");
+  // one statement, one snapshot of the database: position and admission mark are never a replica's remembered values
+  const r = await q(
+    `SELECT w.position, s.upto, (extract(epoch FROM s.next_at - clock_timestamp()) * 1000)::float8 AS next_ms, k.sold >= k.capacity AS sold_out,
+            (SELECT extract(epoch FROM b.at + make_interval(secs => $3) - clock_timestamp())::float8 FROM admit_batches b
+              WHERE b.event_id = w.event_id AND b.upto >= w.position ORDER BY b.upto LIMIT 1) AS left_s
+       FROM queue_entries w JOIN event_queue s USING (event_id) JOIN event_counters k USING (event_id)
+      WHERE w.event_id = $1 AND w.user_id = $2`, [eventId, userId, e.admissionSeconds]);
+  if (!r.rows.length) fail(404, "not_in_queue");
+  const x = r.rows[0]; const position = Number(x.position), upto = Number(x.upto);
+  if (x.sold_out) { soldOutEvents.add(eventId); return { status, body: { state: "sold_out", position, retryAfterMs: 30000 } }; }
+  if (position <= upto) {
+    const left = x.left_s === null ? 0 : Number(x.left_s);
+    return { status, body: { state: "admitted", position, retryAfterMs: 5000, admissionSecondsLeft: Math.max(0, Math.floor(left)), ...(left <= 0 ? { admissionOver: true } : {}) } };
+  }
+  // when this buyer's batch is due: batches still ahead, one per interval, counted from the next batch time
+  const batchesAhead = Math.ceil((position - upto) / e.admitBatchSize) - 1;
+  const eta = Math.max(0, Number(x.next_ms)) + batchesAhead * e.admitIntervalMs + 250;
+  return { status, body: { state: "waiting", position, ahead: position - upto - 1, retryAfterMs: Math.round(Math.min(30000, Math.max(1000, eta))) } };
+}
+
+type HoldRow = { id: string; event_id: number; seats: number[]; quantity: number | null; amount_cents: number; status: string; expires_at: Date; live: boolean; order_id: string | null };
+const HOLD_COLS = `h.id, h.event_id, h.seats, h.quantity, h.amount_cents, h.status, h.expires_at,
   (h.expires_at > clock_timestamp() OR h.pay_lease_until IS NOT NULL) AS live,
   (SELECT o.id FROM orders o WHERE o.hold_id = h.id) AS order_id`;
 
 async function holdView(h: HoldRow) {
-  const e = (await getEvent(h.event_id))!; const v = (await getVenue(e.venueId))!;
+  const e = (await getEvent(h.event_id))!; const v = e.mode === "ga" ? null : (await getVenue(e.venueId!))!;
   // an overdue hold reads as expired even in the instant before the sweeper frees its seats
   const status = h.status === "active" && !h.live ? "expired" : h.status;
-  return { holdId: h.id, status, eventId: h.event_id, seats: h.seats.map((n) => seatId(v, n)), amountCents: h.amount_cents, expiresAt: new Date(h.expires_at).toISOString(), ...(h.order_id ? { orderId: h.order_id } : {}) };
+  return { holdId: h.id, status, eventId: h.event_id, ...(v ? { seats: h.seats.map((n) => seatId(v, n)) } : { quantity: h.quantity ?? 0 }), amountCents: h.amount_cents, expiresAt: new Date(h.expires_at).toISOString(), ...(h.order_id ? { orderId: h.order_id } : {}) };
 }
 
 async function getHold(id: string, userId: number): Promise<Reply> {
@@ -237,24 +325,22 @@ async function myHolds(userId: number, eventId: string | null): Promise<Reply> {
 async function releaseHold(id: string, userId: number): Promise<Reply> {
   // a hold that is being paid for cannot be released until the provider has answered
   for (let i = 0; i < 100; i++) {
-    const r = await q(
-      `WITH rel AS (UPDATE holds SET status = 'released' WHERE id = $1 AND user_id = $2 AND status = 'active' AND pay_lease_until IS NULL RETURNING id),
-            del AS (DELETE FROM seat_claims c USING rel WHERE c.hold_id = rel.id AND NOT c.sold)
-       SELECT (SELECT count(*) FROM rel)::int AS released,
-              (SELECT status FROM holds WHERE id = $1 AND user_id = $2) AS status`, [id, userId]);
-    const { released, status } = r.rows[0];
-    if (released) return { status: 204 };
-    if (status === null) fail(404, "not_found");
-    if (status === "purchased") fail(409, "already_purchased");
-    if (status !== "active") return { status: 204 }; // already released or expired: the seats are free
+    const st = (await q("SELECT release_hold($1, $2) AS st", [id, userId])).rows[0].st as string | null;
+    if (st === "done") return { status: 204 };
+    if (st === null) fail(404, "not_found");
+    if (st === "purchased") fail(409, "already_purchased");
+    if (st !== "active") return { status: 204 }; // already released or expired: the seats are free
     await new Promise((res) => setTimeout(res, 200));
   }
   return fail(409, "payment_in_progress");
 }
 
-async function orderBody(o: { orderId: string; eventId: number; seatNos: number[]; amountCents: number; createdAt: string }) {
-  const e = (await getEvent(o.eventId))!; const v = (await getVenue(e.venueId))!;
-  return { orderId: o.orderId, eventId: o.eventId, seats: o.seatNos.map((n) => seatId(v, n)), quantity: o.seatNos.length, amountCents: o.amountCents, createdAt: o.createdAt };
+async function orderBody(o: Order) {
+  const e = (await getEvent(o.eventId))!;
+  const base = { orderId: o.orderId, eventId: o.eventId };
+  if (e.mode === "ga") return { ...base, quantity: o.quantity, amountCents: o.amountCents, createdAt: o.createdAt };
+  const v = (await getVenue(e.venueId!))!;
+  return { ...base, seats: o.seatNos.map((n) => seatId(v, n)), quantity: o.seatNos.length, amountCents: o.amountCents, createdAt: o.createdAt };
 }
 
 async function doCheckout(id: string, userId: number): Promise<Reply> {
@@ -266,9 +352,9 @@ async function doCheckout(id: string, userId: number): Promise<Reply> {
 }
 
 async function myOrders(userId: number): Promise<Reply> {
-  const r = await q("SELECT id, event_id, seats, amount_cents, created_at FROM orders WHERE user_id = $1 ORDER BY created_at DESC, id", [userId]);
+  const r = await q(ORDER_SQL + " WHERE user_id = $1 ORDER BY created_at DESC, id", [userId]);
   const orders = [];
-  for (const x of r.rows) orders.push(await orderBody({ orderId: x.id, eventId: x.event_id, seatNos: x.seats, amountCents: x.amount_cents, createdAt: new Date(x.created_at).toISOString() }));
+  for (const x of r.rows) orders.push(await orderBody(toOrder(x)));
   return { status: 200, body: { orders } };
 }
 

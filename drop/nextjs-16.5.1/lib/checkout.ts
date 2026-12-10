@@ -6,12 +6,13 @@
 // An attempt whose outcome is unknown (timeout, crash) is driven to a definite answer with the same key, by this
 // process or, when the lease lapses, by any replica's reconciler.
 import crypto from "node:crypto";
-import { pool, q, paymentUrl } from "./db";
+import { q, paymentUrl } from "./db";
 
-export type Order = { orderId: string; eventId: number; seatNos: number[]; amountCents: number; createdAt: string };
+export type Order = { orderId: string; eventId: number; seatNos: number[]; quantity: number; amountCents: number; createdAt: string };
+export const ORDER_SQL = "SELECT id, event_id, seats, quantity, amount_cents, created_at FROM orders";
 export type PayResult = { status: 201; order: Order } | { status: 402 } | { status: 503 } | { status: 410 };
 
-const LEASE_S = 40;
+const LEASE_S = 20;
 const WAIT_MS = +(process.env.CHECKOUT_WAIT_MS || 15000);      // how long one request waits for the provider
 const ATTEMPT_MS = +(process.env.PAYMENT_ATTEMPT_MS || 30000); // how long one provider call may take
 
@@ -20,33 +21,20 @@ const g = globalThis as G;
 const flights = (g.__dropFlights ||= new Map());
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-const toOrder = (r: { id: string; event_id: number; seats: number[]; amount_cents: number; created_at: Date }): Order =>
-  ({ orderId: r.id, eventId: r.event_id, seatNos: r.seats, amountCents: r.amount_cents, createdAt: new Date(r.created_at).toISOString() });
+export const toOrder = (r: { id: string; event_id: number; seats: number[]; quantity: number | null; amount_cents: number; created_at: Date }): Order =>
+  ({ orderId: r.id, eventId: r.event_id, seatNos: r.seats, quantity: r.quantity ?? r.seats.length, amountCents: r.amount_cents, createdAt: new Date(r.created_at).toISOString() });
 
 export async function orderForHold(holdId: string): Promise<Order | null> {
-  const r = await q("SELECT id, event_id, seats, amount_cents, created_at FROM orders WHERE hold_id = $1", [holdId]);
+  const r = await q(ORDER_SQL + " WHERE hold_id = $1", [holdId]);
   return r.rows.length ? toOrder(r.rows[0]) : null;
 }
 
 async function finalize(holdId: string, chargeId: string | null): Promise<Order> {
-  const c = await pool().connect();
-  try {
-    await c.query("BEGIN");
-    const h = await c.query("UPDATE holds SET status = 'purchased', pay_lease_until = NULL WHERE id = $1 AND status = 'active' RETURNING user_id, event_id, seats, amount_cents", [holdId]);
-    if (h.rows.length) {
-      const x = h.rows[0];
-      await c.query("INSERT INTO orders (id, hold_id, user_id, event_id, seats, amount_cents, charge_id) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (hold_id) DO NOTHING",
-        ["ord_" + crypto.randomBytes(12).toString("hex"), holdId, x.user_id, x.event_id, x.seats, x.amount_cents, chargeId]);
-      await c.query("UPDATE seat_claims SET sold = true WHERE hold_id = $1", [holdId]);
-    }
-    const o = await c.query("SELECT id, event_id, seats, amount_cents, created_at FROM orders WHERE hold_id = $1", [holdId]);
-    await c.query("COMMIT");
-    if (!o.rows.length) throw new Error("charged hold " + holdId + " is not active and has no order");
-    return toOrder(o.rows[0]);
-  } catch (e) {
-    try { await c.query("ROLLBACK"); } catch {}
-    throw e;
-  } finally { c.release(); }
+  // one statement = one transaction: hold -> purchased, order, seats sold, counters (see finalize_hold in db/schema.sql)
+  await q("SELECT finalize_hold($1, $2, $3)", [holdId, "ord_" + crypto.randomBytes(12).toString("hex"), chargeId]);
+  const o = await q(ORDER_SQL + " WHERE hold_id = $1", [holdId]);
+  if (!o.rows.length) throw new Error("charged hold " + holdId + " is not active and has no order");
+  return toOrder(o.rows[0]);
 }
 
 async function finalizeWithRetry(holdId: string, chargeId: string | null): Promise<Order | null> {
@@ -66,7 +54,7 @@ const clearLease = async (holdId: string) => {
 async function drive(holdId: string, amountCents: number): Promise<PayResult> {
   const beat = setInterval(() => {
     q(`UPDATE holds SET pay_lease_until = clock_timestamp() + interval '${LEASE_S} seconds' WHERE id = $1 AND status = 'active' AND pay_lease_until IS NOT NULL`, [holdId]).catch(() => {});
-  }, 10000);
+  }, 5000);
   try {
     if (amountCents <= 0) { // free tickets: nothing to charge
       const o = await finalizeWithRetry(holdId, null);

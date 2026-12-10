@@ -20,7 +20,13 @@ glob token: str = "",
      ui: dict[str, any] = {},
      cursor_at: Point | None = None,
      cursor_timer: bool = False,
-     repaint_due: bool = False;
+     repaint_due: bool = False,
+     notes: dict[str, list[any]] = {},
+     note_ids: dict[str, bool] = {},
+     hist_open: bool = False,
+     hist_pick: int = -1,
+     hist_top: int = 0,
+     hist_low: int = 0;
 
 obj Point {
     has x: float,
@@ -140,6 +146,34 @@ def release(sid: str, mark: int);
 def send_patch(sid: str, body: dict[str, any], mark: int);
 
 def create_at(kind: str, x: float, y: float);
+
+def place_new(body: dict[str, any]);
+
+def side_panel(side: any);
+
+def load_notes;
+
+def take_note(c: any);
+
+def show_notes;
+
+def send_note;
+
+def open_history;
+
+def more_history;
+
+def take_history(status: int, data: any, fresh: bool);
+
+def hist_item(seq: int, kind: str, sid: str, first: bool);
+
+def hist_mark;
+
+def restore_picked;
+
+def on_image(e: any);
+
+def image_ready(iid: str, url: str);
 
 def delete_picked;
 

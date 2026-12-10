@@ -83,10 +83,21 @@ impl opt_id(d: dict[str, any]) -> str | None {
     raise Bad("id must be 8 to 64 characters of A-Z, a-z, 0-9, _ and -");
 }
 
+impl opt_image(d: dict[str, any]) -> str | None {
+    v: any = d.get("imageId");
+    if v is None {
+        return None;
+    }
+    if isinstance(v, str) and v in images {
+        return v;
+    }
+    raise Bad("imageId must be the id of an uploaded image");
+}
+
 impl read_shape(b: Board, d: dict[str, any], sid: str, more: dict[str, bool]) -> Shape {
     kind: any = d.get("type");
     if not isinstance(kind, str) or kind not in kinds {
-        raise Bad("type must be one of rect, ellipse, sticky, line, frame");
+        raise Bad("type must be one of rect, ellipse, sticky, line, frame, image");
     }
     s = Shape(
         id=sid,
@@ -108,6 +119,13 @@ impl read_shape(b: Board, d: dict[str, any], sid: str, more: dict[str, bool]) ->
     if frame is not None {
         s.frame = frame;
     }
+    if kind == "image" {
+        image = opt_image(d);
+        if image is None {
+            raise Bad("an image shape needs an imageId");
+        }
+        s.image = image;
+    }
     return s;
 }
 
@@ -122,7 +140,7 @@ impl emit_shape(b: Board, s: Shape, uid: str, opid: str | None) {
         data += ',"opId":' + json.dumps(opid);
     }
     data += "}";
-    add_change(b.id, b.seq, data);
+    add_change(b.id, b.seq, data, s.id, "shape", uid);
     put_shape(b.id, s);
     send_all(b, data);
 }
@@ -136,9 +154,80 @@ impl emit_delete(b: Board, sid: str, uid: str) {
         + ',"by":'
         + json.dumps(uid)
         + "}";
-    add_change(b.id, b.seq, data);
+    add_change(b.id, b.seq, data, sid, "delete", uid);
     drop_shape(b.id, sid);
     send_all(b, data);
+}
+
+impl remove_shape(b: Board, sid: str, uid: str) {
+    del b.shapes[sid];
+    if b.comments {
+        kept = [c for c in b.comments if c.shape != sid];
+        if len(kept) != len(b.comments) {
+            b.comments = kept;
+            drop_comments(b.id, sid);
+        }
+    }
+    emit_delete(b, sid, uid);
+}
+
+impl restore_board(b: Board, uid: str, seq: int) -> Outcome {
+    then: dict[str, Shape] = {};
+    for js in shapes_at(b.id, seq) {
+        s = shape_from(json.loads(js), 0, js);
+        then[s.id] = s;
+    }
+    order = [s for s in then.values() if s.kind == "frame"]
+        + [s for s in then.values() if s.kind != "frame"];
+    for t in order {
+        cur = b.shapes.get(t.id);
+        if cur is not None {
+            if cur.same(t) {
+                continue;
+            }
+            t.version = max(cur.version, t.version) + 1;
+            t.ord = cur.ord;
+        } else {
+            t.version = max(last_version(b.id, t.id), t.version) + 1;
+        }
+        b.shapes[t.id] = t;
+        emit_shape(b, t, uid, None);
+    }
+    for sid in [k for k in b.shapes.keys() if k not in then] {
+        remove_shape(b, sid, uid);
+    }
+    return Outcome(200, '{"seq":' + str(b.seq) + "}");
+}
+
+impl add_note(b: Board, sid: str, text: any, author: str) -> Outcome {
+    if sid not in b.shapes {
+        return Outcome(404, '{"error":"no such shape"}');
+    }
+    if not isinstance(text, str) or len(text) < 1 or len(text) > 2000 {
+        raise Bad("text must be a string of 1 to 2000 characters");
+    }
+    stamp = time.time();
+    c = Comment(id="m" + secrets.token_hex(8), shape=sid, js="");
+    c.js = '{"id":"'
+        + c.id
+        + '","shapeId":'
+        + json.dumps(sid)
+        + ',"text":'
+        + json.dumps(text)
+        + ',"author":'
+        + author
+        + ',"createdAt":"'
+        + iso(stamp)
+        + '"}';
+    b.comments.append(c);
+    add_comment(b.id, c, stamp);
+    if b.subs {
+        chunk = sse_chunk('{"kind":"comment","comment":' + c.js + "}");
+        for sub in b.subs {
+            push(sub, chunk);
+        }
+    }
+    return Outcome(201, c.js);
 }
 
 impl send_all(b: Board, data: str) {
@@ -223,6 +312,7 @@ impl patch_shape(b: Board, uid: str, sid: str, d: dict[str, any]) -> Outcome {
     color = opt_color(d);
     frame = opt_frame(b, d, {}, sid);
     opid = opt_opid(d);
+    image = opt_image(d) if s.kind == "image" else None;
     if d.get("baseVersion") is not None {
         base = need_num(d, "baseVersion");
         if base != float(s.version) {
@@ -254,6 +344,9 @@ impl patch_shape(b: Board, uid: str, sid: str, d: dict[str, any]) -> Outcome {
     if frame is not None {
         s.frame = frame;
     }
+    if image is not None {
+        s.image = image;
+    }
     s.version += 1;
     emit_shape(b, s, uid, opid);
     if s.kind == "frame" and (dx != 0.0 or dy != 0.0) {
@@ -283,7 +376,6 @@ impl delete_shape(b: Board, uid: str, sid: str) -> Outcome {
             }
         }
     }
-    del b.shapes[sid];
-    emit_delete(b, sid, uid);
+    remove_shape(b, sid, uid);
     return Outcome(204, "");
 }

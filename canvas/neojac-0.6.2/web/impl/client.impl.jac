@@ -248,6 +248,12 @@ impl show_board {
     picked = "";
     ox = 0.0;
     oy = 0.0;
+    notes = {};
+    note_ids = {};
+    hist_open = False;
+    hist_pick = -1;
+    hist_top = 0;
+    hist_low = 0;
     bar = header(top);
     tool_button(bar, "select", "Select");
     tool_button(bar, "rect", "Rectangle");
@@ -267,7 +273,9 @@ impl show_board {
     add(bar, make("span", "grow"));
     account(bar);
     ui["error"] = add(top, make("div", "error", "error"));
-    canvas = add(top, make("div", "canvas", "canvas"));
+    main = add(top, make("div", "main"));
+    canvas = add(main, make("div", "canvas", "canvas"));
+    side_panel(add(main, make("div", "side")));
     ui["canvas"] = canvas;
     ui["layer"] = add(canvas, make("div", "layer"));
     canvas.addEventListener("mousedown", on_down);
@@ -298,6 +306,10 @@ impl load_board {
                 document.title = String(data.name) + " - Canvas";
                 repaint();
                 open_stream();
+                load_notes();
+                if hist_open {
+                    open_history();
+                }
             } elif status == 401 {
                 keep_session("", "");
                 show();
@@ -338,6 +350,7 @@ impl open_stream {
                 lambda {
                     if source is None and wanted == board_id and ui.get("canvas") is not None {
                         open_stream();
+                        load_notes();
                     }
                 },
                 1000,
@@ -353,11 +366,22 @@ impl on_event(ev: any) {
             seq = int(ev.seq);
         }
         take_shape(ev.shape);
+        if hist_open and int(ev.seq) > hist_top {
+            hist_item(int(ev.seq), "shape", String(ev.shape.id), True);
+        }
+    } elif kind == "comment" {
+        take_note(ev.comment);
     } elif kind == "delete" {
         if int(ev.seq) > seq {
             seq = int(ev.seq);
         }
         sid = String(ev.id);
+        if hist_open and int(ev.seq) > hist_top {
+            hist_item(int(ev.seq), "delete", sid, True);
+        }
+        if sid in notes {
+            del notes[sid];
+        }
         if sid in shapes {
             del shapes[sid];
             paint(sid);
@@ -489,6 +513,10 @@ impl paint(sid: str) {
         e.setAttribute("data-type", kind);
         if kind == "line" {
             add(e, make("div", "stroke"));
+        } elif kind == "image" {
+            pic = add(e, make("img"));
+            pic.setAttribute("draggable", "false");
+            pic.setAttribute("alt", "");
         }
         add(e, make("span", "label"));
         els[sid] = e;
@@ -518,6 +546,12 @@ impl paint(sid: str) {
         ss.background = color;
     } elif kind == "frame" {
         st.background = color + "22";
+    } elif kind == "image" {
+        img: any = e.firstChild;
+        src = "/images/" + String(s.imageId);
+        if img.getAttribute("src") != src {
+            img.setAttribute("src", src);
+        }
     } else {
         st.background = color;
     }
@@ -586,6 +620,7 @@ impl pick(sid: str) {
         s: any = shapes.get(sid);
         box.value = "" if s is None else String(s.text);
     }
+    show_notes();
 }
 
 impl new_id -> str {
@@ -688,6 +723,11 @@ impl create_at(kind: str, x: float, y: float) {
         "text": "",
         "color": "#a0c4ff" if kind == "frame" else ("#333333" if kind == "line" else "#ffd966"),
     };
+    place_new(body);
+}
+
+impl place_new(body: dict[str, any]) {
+    sid = String(body["id"]);
     ghost: any = JSON.parse(JSON.stringify(body));
     ghost.frameId = None;
     ghost.version = 0;
@@ -1006,4 +1046,354 @@ impl hold_body(k: Hold) -> dict[str, any] {
         body["h"] = k.h;
     }
     return body;
+}
+
+impl side_panel(side: any) {
+    add(side, make("h3", "", "", "Image"));
+    file = add(side, make("input", "", "image-file"));
+    file.setAttribute("type", "file");
+    file.setAttribute("accept", "image/png,image/jpeg");
+    file.addEventListener("change", on_image);
+    add(side, make("h3", "", "", "Comments"));
+    ui["notes"] = add(side, make("div", "notes"));
+    row = add(side, make("form", "row"));
+    words = add(row, make("input", "", "comment-input"));
+    words.setAttribute("placeholder", "Comment on the selected shape");
+    words.setAttribute("maxlength", "2000");
+    ui["note"] = words;
+    go = add(row, make("button", "", "comment-submit", "Add"));
+    go.setAttribute("type", "submit");
+    row.addEventListener(
+        "submit",
+        lambda (e: any) {
+            e.preventDefault();
+            send_note();
+        },
+    );
+    add(side, make("h3", "", "", "History"));
+    row2 = add(side, make("div", "row"));
+    opener = add(row2, make("button", "", "history-open", "Show history"));
+    opener.addEventListener("click", lambda (e: any) { open_history(); });
+    back = add(row2, make("button", "", "history-restore", "Restore"));
+    back.addEventListener("click", lambda (e: any) { restore_picked(); });
+    ui["history"] = add(side, make("div", "history"));
+    more = add(side, make("button", "more", "", "Earlier changes"));
+    more.addEventListener("click", lambda (e: any) { more_history(); });
+    more.style.display = "none";
+    ui["more"] = more;
+    show_notes();
+}
+
+impl load_notes {
+    wanted = board_id;
+    request(
+        "GET",
+        "/api/boards/" + wanted + "/comments",
+        None,
+        lambda (status: int, data: any) {
+            if wanted != board_id or ui.get("canvas") is None or status != 200 or data is None {
+                return;
+            }
+            notes = {};
+            note_ids = {};
+            for c in data.comments {
+                take_note(c);
+            }
+            show_notes();
+        },
+    );
+}
+
+impl take_note(c: any) {
+    cid = String(c.id);
+    if cid in note_ids {
+        return;
+    }
+    note_ids[cid] = True;
+    sid = String(c.shapeId);
+    if sid not in notes {
+        notes[sid] = [];
+    }
+    notes[sid].append(c);
+    if sid == picked {
+        show_notes();
+    }
+}
+
+impl show_notes {
+    box: any = ui.get("notes");
+    if box is None {
+        return;
+    }
+    box.textContent = "";
+    if picked == "" {
+        add(box, make("div", "muted", "", "Select a shape to see its comments."));
+        return;
+    }
+    mine: any = notes.get(picked);
+    if mine is None {
+        return;
+    }
+    for c in mine {
+        item = add(box, make("div", "note", "comment", String(c.text)));
+        item.setAttribute("data-comment-id", String(c.id));
+        item.setAttribute("data-author", String(c.author.username));
+        item.setAttribute("title", String(c.author.username) + ", " + String(c.createdAt));
+    }
+    box.scrollTop = box.scrollHeight;
+}
+
+impl send_note {
+    field: any = ui.get("note");
+    sid = picked;
+    words = String(field.value);
+    if sid == "" or sid not in shapes {
+        say("Select a shape to comment on.");
+        return;
+    }
+    if len(words) < 1 or len(words) > 2000 {
+        say("A comment has 1 to 2000 characters.");
+        return;
+    }
+    field.value = "";
+    enqueue(
+        "POST",
+        base_path() + "/" + sid + "/comments",
+        {"text": words},
+        sid,
+        lambda (status: int, data: any) {
+            if status == 201 and data is not None {
+                say("");
+                take_note(data);
+            } else {
+                say(reason(status, data, "The comment was not added"));
+            }
+        },
+    );
+}
+
+impl open_history {
+    hist_open = True;
+    wanted = board_id;
+    request(
+        "GET",
+        "/api/boards/" + wanted + "/history?limit=100",
+        None,
+        lambda (status: int, data: any) {
+            if wanted == board_id and ui.get("canvas") is not None {
+                take_history(status, data, True);
+            }
+        },
+    );
+}
+
+impl more_history {
+    wanted = board_id;
+    request(
+        "GET",
+        "/api/boards/" + wanted + "/history?limit=200&before=" + String(hist_low),
+        None,
+        lambda (status: int, data: any) {
+            if wanted == board_id and ui.get("canvas") is not None {
+                take_history(status, data, False);
+            }
+        },
+    );
+}
+
+impl take_history(status: int, data: any, fresh: bool) {
+    box: any = ui.get("history");
+    if status != 200 or data is None {
+        say(reason(status, data, "The history could not be loaded"));
+        return;
+    }
+    if fresh {
+        box.textContent = "";
+        hist_top = 0;
+        hist_low = 0;
+    }
+    for ch in data.changes {
+        n = int(ch.seq);
+        if hist_low == 0 or n < hist_low {
+            hist_item(n, String(ch.kind), String(ch.shapeId), False);
+        }
+    }
+    more: any = ui.get("more");
+    more.style.display = "" if hist_low > 1 else "none";
+    hist_mark();
+}
+
+impl hist_item(seq: int, kind: str, sid: str, first: bool) {
+    box: any = ui.get("history");
+    if box is None {
+        return;
+    }
+    label = "#" + String(seq) + " " + ("deleted " if kind == "delete" else "changed ") + sid;
+    item = make("button", "hist", "history-item", label);
+    item.setAttribute("data-seq", String(seq));
+    item.setAttribute("data-kind", kind);
+    item.setAttribute("data-selected", "true" if seq == hist_pick else "false");
+    item.addEventListener(
+        "click",
+        lambda (e: any) {
+            hist_pick = seq;
+            hist_mark();
+        },
+    );
+    if first and box.firstChild is not None {
+        box.insertBefore(item, box.firstChild);
+    } else {
+        box.appendChild(item);
+    }
+    if seq > hist_top {
+        hist_top = seq;
+    }
+    if hist_low == 0 or seq < hist_low {
+        hist_low = seq;
+    }
+}
+
+impl hist_mark {
+    box: any = ui.get("history");
+    if box is None {
+        return;
+    }
+    for item in box.children {
+        on = String(item.getAttribute("data-seq")) == String(hist_pick);
+        item.setAttribute("data-selected", "true" if on else "false");
+        item.className = "hist on" if on else "hist";
+    }
+}
+
+impl restore_picked {
+    if hist_pick < 0 {
+        say("Choose a change in the history first.");
+        return;
+    }
+    enqueue(
+        "POST",
+        "/api/boards/" + board_id + "/restore",
+        {"seq": hist_pick},
+        "",
+        lambda (status: int, data: any) {
+            if status == 200 {
+                say("");
+            } else {
+                say(reason(status, data, "The board was not restored"));
+            }
+        },
+    );
+}
+
+impl on_image(e: any) {
+    field: any = e.target;
+    if not bool(field.files) or int(field.files.length) == 0 {
+        return;
+    }
+    file: any = field.files[0];
+    kind = String(file.type or "");
+    name = String(file.name or "").lower();
+    if kind == "" {
+        if name.endswith(".png") {
+            kind = "image/png";
+        } elif name.endswith(".jpg") or name.endswith(".jpeg") {
+            kind = "image/jpeg";
+        }
+    }
+    if kind != "image/png" and kind != "image/jpeg" {
+        say("An image must be a PNG or a JPEG.");
+        field.value = "";
+        return;
+    }
+    if int(file.size) > 2 * 1024 * 1024 {
+        say("An image has at most 2 MB.");
+        field.value = "";
+        return;
+    }
+    wanted = board_id;
+    fetch(
+        "/api/boards/" + wanted + "/images",
+        {
+            "method": "POST",
+            "headers": {"Authorization": "Bearer " + token, "Content-Type": kind},
+            "body": file,
+        },
+    ).then(
+        lambda (r: any) -> any {
+            return r.json().then(
+                lambda (data: any) {
+                    field.value = "";
+                    if wanted != board_id or ui.get("canvas") is None {
+                        return;
+                    }
+                    if int(r.status) == 201 {
+                        say("");
+                        image_ready(String(data.imageId), String(data.url));
+                    } else {
+                        say(reason(int(r.status), data, "The image was not uploaded"));
+                    }
+                },
+            );
+        },
+    ).catch(
+        lambda (err: any) {
+            field.value = "";
+            say("The image was not uploaded.");
+        }
+    );
+}
+
+impl image_ready(iid: str, url: str) {
+    probe: any = document.createElement("img");
+    done = False;
+    put = lambda (w: float, h: float) {
+        if done or ui.get("canvas") is None {
+            return;
+        }
+        done = True;
+        x = float(Math.round(ox + 40));
+        y = float(Math.round(oy + 40));
+        for i in range(12) {
+            free = True;
+            for sid in shapes {
+                box = box_of(sid);
+                if min(box[0], box[0] + box[2]) < x + w
+                    and max(box[0], box[0] + box[2]) > x
+                    and min(box[1], box[1] + box[3]) < y + h
+                    and max(box[1], box[1] + box[3]) > y
+                {
+                    free = False;
+                    break;
+                }
+            }
+            if free {
+                break;
+            }
+            x += 40.0;
+            y += 30.0;
+        }
+        place_new({
+            "id": new_id(),
+            "type": "image",
+            "x": x,
+            "y": y,
+            "w": w,
+            "h": h,
+            "text": "",
+            "color": "#ffffff",
+            "imageId": iid,
+        });
+    };
+    probe.onload = lambda (e: any) {
+        nw = float(probe.naturalWidth);
+        nh = float(probe.naturalHeight);
+        if nw <= 0 or nh <= 0 {
+            put(240.0, 180.0);
+            return;
+        }
+        scale = min(320.0 / nw, 320.0 / nh);
+        put(float(Math.round(max(40.0, nw * scale))), float(Math.round(max(40.0, nh * scale))));
+    };
+    probe.onerror = lambda (e: any) { put(240.0, 180.0); };
+    probe.src = url;
 }

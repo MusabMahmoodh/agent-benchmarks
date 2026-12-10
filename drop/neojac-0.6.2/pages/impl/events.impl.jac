@@ -16,6 +16,12 @@ impl page(id: str) -> JsxPage {
     has order_seats: str = "";
     has error: str = "";
     has working: bool = False;
+    has mode: str = "reserved";
+    has queued: bool = False;
+    has queue_state: str = "";
+    has queue_place: int = 0;
+    has quantity: int = 1;
+    has limit: int = 8;
     has ticker: Ref[any] = Ref(None);
     has poller: Ref[any] = Ref(None);
 
@@ -30,6 +36,9 @@ impl page(id: str) -> JsxPage {
             title = str(r.data["name"]);
             starts = str(r.data["startsAt"]);
             price = int(r.data["priceCents"]);
+            mode = str(r.data["mode"]);
+            queued = r.data["queue"] == True;
+            limit = int(r.data["perUserLimit"]);
             c: any = r.data["counts"];
             counts = str(c["available"])
                 + " available, "
@@ -44,7 +53,48 @@ impl page(id: str) -> JsxPage {
         }
     }
 
+    async def load_queue(join: bool) {
+        if not queued {
+            return;
+        }
+        r: ApiResult = await call_api("POST" if join else "GET", "/api/events/" + id + "/queue");
+        if r.status == 200 or r.status == 201 {
+            queue_state = str(r.data["state"]);
+            queue_place = int(r.data["position"]);
+        } elif r.status == 404 and not join {
+            await load_queue(True);
+        }
+    }
+
+    def queue_text -> str {
+        if not queued or queue_state == "" {
+            return "";
+        }
+        if queue_state == "waiting" {
+            return "You are in the waiting room, at place " + str(queue_place) + ". Keep this page open.";
+        }
+        if queue_state == "admitted" {
+            return "It is your turn: you can reserve now.";
+        }
+        return "This event is sold out.";
+    }
+
+    def more(e: any) {
+        if quantity < 8 and quantity < limit {
+            quantity = quantity + 1;
+        }
+    }
+
+    def fewer(e: any) {
+        if quantity > 1 {
+            quantity = quantity - 1;
+        }
+    }
+
     async def load_seats {
+        if mode == "ga" {
+            return;
+        }
         r: ApiResult = await call_api("GET", "/api/events/" + id + "/seats");
         if r.status == 401 {
             lost_session();
@@ -155,13 +205,17 @@ impl page(id: str) -> JsxPage {
             error = "Pay for or release the seats you hold before reserving more.";
             return;
         }
-        if len(selected) == 0 {
+        if mode != "ga" and len(selected) == 0 {
             error = "Select at least one available seat first.";
             return;
         }
         working = True;
         error = "";
-        r: ApiResult = await call_api("POST", "/api/events/" + id + "/holds", {"seats": selected});
+        asked: dict[str, any] = {"seats": selected};
+        if mode == "ga" {
+            asked = {"quantity": quantity};
+        }
+        r: ApiResult = await call_api("POST", "/api/events/" + id + "/holds", asked);
         if r.status == 201 {
             hold_id = str(r.data["holdId"]);
             hold_expires = float(globalThis.Date.parse(str(r.data["expiresAt"])));
@@ -191,8 +245,12 @@ impl page(id: str) -> JsxPage {
         error = "";
         r: ApiResult = await call_api("POST", "/api/holds/" + hold_id + "/checkout");
         if r.status == 201 {
-            bought: list[str] = r.data["seats"];
-            order_seats = ", ".join(bought);
+            if mode == "ga" {
+                order_seats = str(r.data["quantity"]) + " tickets";
+            } else {
+                bought: list[str] = r.data["seats"];
+                order_seats = ", ".join(bought);
+            }
             order_id = str(r.data["orderId"]);
             forget_hold();
         } elif r.status == 401 {
@@ -228,6 +286,9 @@ impl page(id: str) -> JsxPage {
         if not working {
             await load_seats();
             await load_event();
+            if queue_state == "waiting" {
+                await load_queue(False);
+            }
         }
     }
 
@@ -235,6 +296,7 @@ impl page(id: str) -> JsxPage {
         ticker.current = setInterval(lambda { tick(); }, 250);
         poller.current = setInterval(lambda { refresh() }, 3000);
         await load_event();
+        await load_queue(True);
         await restore_hold();
         await load_seats();
     }
@@ -248,11 +310,19 @@ impl page(id: str) -> JsxPage {
         <p><Link to="/">All events</Link></p>
         <h1>{title}</h1>
         <p class="muted">{starts} · {money(price)} per seat · {counts}</p>
+        <p class="muted" data-testid="queue-status">{queue_text()}</p>
         <p class="error" data-testid="error" role="alert">{error}</p>
         <div class="actions">
-            <button type="button" data-testid="reserve" onClick={reserve}>Reserve {len(
-                    selected
-                )} selected</button>
+            {(<span class="timer">
+                    <button type="button" data-testid="quantity-less" onClick={fewer}>−</button>
+                    <span data-testid="quantity"> {quantity} </span>
+                    <button type="button" data-testid="quantity-more" onClick={more}>+</button>
+                </span>)
+                if mode == "ga"
+                else None}
+            <button type="button" data-testid="reserve" onClick={reserve}>Reserve {quantity
+                    if mode == "ga"
+                    else len(selected)} {"tickets" if mode == "ga" else "selected"}</button>
             <span class="timer">Time left: <span data-testid="hold-timer">{remaining}</span></span>
             <button type="button" data-testid="checkout" onClick={pay}>Check out{(
                     " · " + money(hold_amount)

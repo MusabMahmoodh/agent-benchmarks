@@ -7,6 +7,7 @@ import hmac;
 import os;
 import sys;
 import re;
+import random;
 import urllib.request;
 import urllib.error;
 
@@ -15,7 +16,14 @@ glob FAR: int = 9000000000000000,
      PAY_TIMEOUT_S: float = 11.0,
      PBKDF_ROUNDS: int = 30000,
      db_lock: threading.RLock = threading.RLock(),
+     read_lock: threading.RLock = threading.RLock(),
      conns: list[sqlite3.Connection] = [],
+     rconns: list[sqlite3.Connection] = [],
+     place_cache: dict[str, int] = {},
+     admit_cache: dict[str, int] = {},
+     soldout_cache: dict[int, bool] = {},
+     last_sweep: list[int] = [0],
+     loop_ident: list[int] = [0],
      token_cache: dict[str, User] = {},
      venue_cache: dict[int, Venue] = {},
      event_cache: dict[int, Event] = {},
@@ -30,6 +38,8 @@ obj Reply {
     has status: int,
         body: str;
 }
+
+obj WouldWait(Exception) {}
 
 obj Abort(Exception) {
     has reply: Reply = Reply(503, "{\"error\": \"busy\"}");
@@ -56,7 +66,21 @@ obj Event {
         name: str,
         starts_at: str,
         price_cents: int,
-        hold_seconds: int;
+        hold_seconds: int,
+        mode: str = "reserved",
+        stock: int = 0,
+        per_user_limit: int = 8,
+        queue: bool = False,
+        admit_batch: int = 100,
+        admit_interval_ms: int = 1000,
+        admission_seconds: int = 600,
+        total: int = 0;
+}
+
+obj Place {
+    has state: str,
+        position: int,
+        retry_ms: int = 1000;
 }
 
 def now_ms -> int;
@@ -73,7 +97,17 @@ def data_dir -> str;
 
 def read_setting(env_name: str, path: str) -> str;
 
+def open_conn(busy_ms: int) -> sqlite3.Connection;
+
 def db -> sqlite3.Connection;
+
+def rdb -> sqlite3.Connection;
+
+def is_busy(ex: Exception) -> bool;
+
+def mark_loop_thread;
+
+def migrate(c: sqlite3.Connection);
 
 def init_schema(c: sqlite3.Connection);
 
@@ -123,13 +157,37 @@ def event_detail(eid_text: str) -> Reply;
 
 def event_seats(user: User, eid_text: str) -> Reply;
 
+def is_sold_out(e: Event) -> bool;
+
+def user_tickets(c: sqlite3.Connection | None, user_id: int, event_id: int, now: int) -> int;
+
+def lookup_place(e: Event, user_id: int, fresh: bool) -> int;
+
+def admitted_until(e: Event, user_id: int, pos: int) -> int;
+
+def may_hold(e: Event, user_id: int) -> bool;
+
+def place_of(e: Event, user_id: int, pos: int) -> Place;
+
+def queue_join(user: User, eid_text: str) -> Reply;
+
+def queue_state(user: User, eid_text: str) -> Reply;
+
 def create_hold(user: User, eid_text: str, body: any) -> Reply;
+
+def hold_seats(user: User, e: Event, v: Venue, body: dict[str, any]) -> Reply;
+
+def hold_tickets(user: User, e: Event, body: dict[str, any]) -> Reply;
+
+def order_json(e: Event | None, order_id: str, event_id: int, seats_json: str, qty: int, amount: int, created: int) -> dict[str, any];
 
 def hold_status(status: str, pay_state: int, expires_at: int, now: int) -> str;
 
 def get_hold(user: User, hold_id: str) -> Reply;
 
 def release_hold(user: User, hold_id: str) -> Reply;
+
+def end_hold(c: sqlite3.Connection, hold_id: str, event_id: int, qty: int, status: str);
 
 def order_reply(c: sqlite3.Connection, order_id: str) -> Reply;
 
@@ -148,6 +206,10 @@ def checkout(user: User, hold_id: str) -> Reply;
 def my_orders(user: User) -> Reply;
 
 def expire_due -> int;
+
+def admit_due;
+
+def admit_one(eid: int);
 
 def recover_one(hold_id: str, expires_at: int);
 

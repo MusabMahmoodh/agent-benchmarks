@@ -2,7 +2,9 @@ import { q } from "./db";
 
 export type Section = { name: string; rows: number; seatsPerRow: number };
 export type Venue = { id: number; name: string; sections: Section[]; seatCount: number; offsets: number[]; byName: Map<string, number>; ids?: string[] };
-export type Event = { id: number; venueId: number; name: string; startsAt: string; priceCents: number; holdSeconds: number };
+export type Event = { id: number; venueId: number | null; name: string; startsAt: string; priceCents: number; holdSeconds: number;
+  mode: "reserved" | "ga"; stock: number | null; perUserLimit: number; queue: boolean; admitBatchSize: number; admitIntervalMs: number; admissionSeconds: number };
+export const EVENT_COLS = "id, venue_id, name, starts_at, price_cents, hold_seconds, mode, stock, per_user_limit, queue, admit_batch_size, admit_interval_ms, admission_seconds";
 
 type G = typeof globalThis & { __dropVenues?: Map<number, Venue>; __dropEvents?: Map<number, Event> };
 const g = globalThis as G;
@@ -26,13 +28,15 @@ export async function getVenue(id: number): Promise<Venue | null> {
   return v;
 }
 
-export function rowToEvent(r: { id: number; venue_id: number; name: string; starts_at: Date; price_cents: number; hold_seconds: number }): Event {
-  return { id: r.id, venueId: r.venue_id, name: r.name, startsAt: new Date(r.starts_at).toISOString(), priceCents: r.price_cents, holdSeconds: r.hold_seconds };
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function rowToEvent(r: any): Event {
+  return { id: r.id, venueId: r.venue_id, name: r.name, startsAt: new Date(r.starts_at).toISOString(), priceCents: r.price_cents, holdSeconds: r.hold_seconds,
+    mode: r.mode, stock: r.stock, perUserLimit: r.per_user_limit, queue: r.queue, admitBatchSize: r.admit_batch_size, admitIntervalMs: r.admit_interval_ms, admissionSeconds: r.admission_seconds };
 }
 
 export async function getEvent(id: number): Promise<Event | null> {
   const c = events.get(id); if (c) return c;
-  const r = await q("SELECT id, venue_id, name, starts_at, price_cents, hold_seconds FROM events WHERE id = $1", [id]);
+  const r = await q(`SELECT ${EVENT_COLS} FROM events WHERE id = $1`, [id]);
   if (!r.rows.length) return null;
   const e = rowToEvent(r.rows[0]);
   if (events.size > 20000) events.clear();

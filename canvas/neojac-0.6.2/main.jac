@@ -36,6 +36,7 @@ glob ep: select.epoll = select.epoll(),
          409: "Conflict",
          411: "Length Required",
          413: "Payload Too Large",
+         415: "Unsupported Media Type",
          431: "Request Header Fields Too Large",
          500: "Internal Server Error",
      },
@@ -48,6 +49,7 @@ glob ep: select.epoll = select.epoll(),
          ".map": "application/json",
          ".svg": "image/svg+xml",
          ".png": "image/png",
+         ".jpg": "image/jpeg",
          ".ico": "image/x-icon",
          ".txt": "text/plain; charset=utf-8",
      };
@@ -102,6 +104,20 @@ def my_boards(c: Conn, u: User);
 
 def whole_board(c: Conn, b: Board);
 
+def query_int(query: str, key: str) -> int | None;
+
+def board_at(c: Conn, b: Board, seq: int);
+
+def board_history(c: Conn, r: Req, b: Board);
+
+def restore(c: Conn, r: Req, b: Board, u: User);
+
+def all_comments(c: Conn, b: Board);
+
+def upload_image(c: Conn, r: Req, b: Board);
+
+def serve_image(c: Conn, r: Req);
+
 def query_value(query: str, key: str) -> str | None;
 
 def open_stream(c: Conn, r: Req, b: Board, u: User);
@@ -140,6 +156,9 @@ with entry {
         if owner is not None {
             tokens[h] = owner;
         }
+    }
+    for iid in load_image_ids() {
+        images[iid] = True;
     }
     load_files(os.environ.get("CANVAS_SITE", "site"), "/");
     serve();

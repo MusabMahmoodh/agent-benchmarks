@@ -37,6 +37,26 @@ The app needs no other service.
   killed and restarted. Boards are read into memory when first used and dropped again when nobody has
   had them open for five minutes.
 
+## Comments, history, restore, images (change 2)
+
+- **Comments** are lines in the board's log too (`{"kind":"comment",...}`, no `seq`), kept in memory per
+  board and in the snapshot. They go out on the event stream as `comment` events; deleting a shape (also
+  by a restore) drops its comments.
+- **History** is the board's log. A sparse index (`seq` -> byte offset, every 256 changes, kept in the
+  snapshot) finds any range of it, so `GET /api/boards/:id/history` reads only the lines it answers with.
+- **An old state** (`GET /api/boards/:id?at=<seq>`): each snapshot that is replaced stays on disk as a
+  checkpoint (`data/boards/<id>.ck<seq>`); the state at `seq` is the nearest checkpoint before it plus
+  the log lines up to `seq`, at most about 5,000 lines however long the history is.
+- **Restore** (`POST /api/boards/:id/restore {seq}`) compares the state at `seq` with the board now, field
+  by field without the version, and makes one ordinary change per shape that differs: frames first, then
+  the other shapes (set back with version + 1, or created again with the same id and a version above
+  any the shape ever had), then the shapes made since are deleted. All of it happens in one synchronous
+  step, so no other edit lands in the middle, and it is appended to the history like any other change.
+- **Late joiners**: `GET /api/boards/:id` is answered from memory in one synchronous step, so its `seq`
+  is exactly the last change in `shapes`; a cold board loads from its snapshot plus the log after it.
+- **Images** are stored as `data/images/<imageId>` with a line in `data/meta.log` (id, content type) and
+  served at `/api/boards/<id>/images/<imageId>` without a token, so an `<img>` can show them.
+
 ## Live updates
 
 `GET /api/boards/:id/events` is a server-sent event stream. `hello` carries the board's `seq`; with

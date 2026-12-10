@@ -24,6 +24,10 @@ const MESSAGES: Record<string, string> = {
   unauthorized: "Please log in again.",
   busy: "The service is busy. Please try again in a moment.",
   network: "Could not reach the server. Please try again.",
+  sold_out: "This event is sold out.",
+  limit_exceeded: "That would be more tickets than one buyer may have for this event.",
+  not_admitted: "It is not your turn yet: join the waiting room and wait to be let in.",
+  invalid_quantity: "Pick between 1 and 8 tickets.",
   invalid_seats: "Pick between 1 and 8 seats.",
   payment_in_progress: "A payment for this hold is still in progress.",
 };

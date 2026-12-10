@@ -17,6 +17,8 @@ graph import {
     core ++> svc {
         Reply,
         Abort,
+        WouldWait,
+        mark_loop_thread,
         err,
         ok,
         log,
@@ -31,6 +33,8 @@ graph import {
         event_detail,
         event_seats,
         create_hold,
+        queue_join,
+        queue_state,
         get_hold,
         release_hold,
         checkout,

@@ -93,7 +93,7 @@ impl flush_out(c: Conn) {
         ep.modify(c.fd, select.EPOLLIN);
         c.wr = False;
     }
-    if not pending and c.close_after {
+    if not pending and c.close_after and c.drain <= 0 {
         close_conn(c);
     }
 }
@@ -132,7 +132,14 @@ impl on_read(c: Conn) {
         return;
     }
     c.seen = now;
-    if c.board is not None or c.close_after {
+    if c.drain > 0 {
+        c.drain -= len(data);
+        if c.drain <= 0 and not c.out {
+            close_conn(c);
+        }
+        return;
+    }
+    if c.board is not None or (c.close_after and c.need == 0) {
         return;
     }
     c.inbuf.extend(data);
@@ -178,6 +185,9 @@ impl read_head(c: Conn, end: int) -> bool {
     }
     size = int(given);
     if size > max_body {
+        if size <= 64 * 1024 * 1024 {
+            c.drain = end + 4 + size - len(c.inbuf);
+        }
         reject(c, 413, "the request is too large");
         return False;
     }
@@ -457,6 +467,117 @@ impl whole_board(c: Conn, b: Board) {
     send(c, 200, snap, "application/json", "Cache-Control: no-store\r\n");
 }
 
+impl query_int(query: str, key: str) -> int | None {
+    given = query_value(query, key);
+    if given is None {
+        return None;
+    }
+    if not given.isdigit() or len(given) > 15 {
+        raise Bad(key + " must be a whole number");
+    }
+    return int(given);
+}
+
+impl board_at(c: Conn, b: Board, seq: int) {
+    if seq > b.seq {
+        fail(c, 404, "the board has not reached that change");
+        return;
+    }
+    send_json(
+        c,
+        200,
+        '{"id":"'
+            + b.id
+            + '","name":'
+            + json.dumps(b.name)
+            + ',"seq":'
+            + str(seq)
+            + ',"shapes":['
+            + ",".join(shapes_at(b.id, seq))
+            + "]}",
+    );
+}
+
+impl board_history(c: Conn, r: Req, b: Board) {
+    limit = query_int(r.query, "limit");
+    before = query_int(r.query, "before");
+    if limit is None {
+        limit = 50;
+    }
+    if limit > 500 {
+        limit = 500;
+    }
+    if before is None {
+        before = b.seq + 1;
+    }
+    parts = [
+        '{"seq":'
+            + str(seq)
+            + ',"kind":"'
+            + kind
+            + '","shapeId":'
+            + json.dumps(sid)
+            + ',"by":'
+            + json.dumps(who)
+            + ',"at":"'
+            + iso(at)
+            + '"}'
+        for (seq, kind, sid, who, at) in history(b.id, limit, before)
+    ];
+    send_json(c, 200, '{"changes":[' + ",".join(parts) + "]}");
+}
+
+impl restore(c: Conn, r: Req, b: Board, u: User) {
+    v: any = body_of(r).get("seq");
+    if isinstance(v, bool) or not isinstance(v, float) or v != v or v < 0.0 or v != float(int(v)) {
+        raise Bad("seq must be a change number");
+    }
+    if v > float(b.seq) {
+        fail(c, 404, "the board has not reached that change");
+        return;
+    }
+    finish(c, restore_board(b, u.id, int(v)));
+}
+
+impl all_comments(c: Conn, b: Board) {
+    send_json(c, 200, '{"comments":[' + ",".join([k.js for k in b.comments]) + "]}");
+}
+
+impl upload_image(c: Conn, r: Req, b: Board) {
+    ctype = r.headers.get("content-type", "").split(";")[0].strip().lower();
+    if ctype != "image/png" and ctype != "image/jpeg" {
+        fail(c, 415, "an image must be image/png or image/jpeg");
+        return;
+    }
+    if len(r.body) > 2 * 1024 * 1024 {
+        fail(c, 413, "an image has at most 2 MB");
+        return;
+    }
+    if len(r.body) == 0 {
+        raise Bad("the image is empty");
+    }
+    iid = "i" + secrets.token_hex(12);
+    add_image(iid, b.id, ctype, r.body);
+    images[iid] = True;
+    send_json(c, 201, '{"imageId":"' + iid + '","url":"/images/' + iid + '"}');
+}
+
+impl serve_image(c: Conn, r: Req) {
+    iid = r.path[8:];
+    found = load_image(iid) if iid in images else None;
+    if found is None {
+        fail(c, 404, "no such image");
+        return;
+    }
+    send(
+        c,
+        200,
+        found[1],
+        found[0],
+        "Cache-Control: public, max-age=31536000, immutable\r\nX-Content-Type-Options: nosniff\r\n",
+    );
+}
+
 impl query_value(query: str, key: str) -> str | None {
     for part in query.split("&") {
         if part.startswith(key + "=") {
@@ -553,7 +674,12 @@ impl board_route(c: Conn, r: Req, u: User, seg: list[str]) {
     m = r.method;
     if n == 4 {
         if m == "GET" or m == "HEAD" {
-            whole_board(c, b);
+            at = query_int(r.query, "at");
+            if at is None {
+                whole_board(c, b);
+            } else {
+                board_at(c, b, at);
+            }
         } else {
             fail(c, 405, "method not allowed");
         }
@@ -573,7 +699,19 @@ impl board_route(c: Conn, r: Req, u: User, seg: list[str]) {
         }
     } elif n == 6 and seg[4] == "shapes" and m == "DELETE" {
         finish(c, delete_shape(b, u.id, seg[5]));
-    } elif n >= 5 and seg[4] in ["events", "cursor", "shapes"] {
+    } elif n == 7 and seg[4] == "shapes" and seg[6] == "comments" and m == "POST" {
+        finish(c, add_note(b, seg[5], body_of(r).get("text"), user_json(u)));
+    } elif n == 5 and seg[4] == "comments" and m == "GET" {
+        all_comments(c, b);
+    } elif n == 5 and seg[4] == "history" and m == "GET" {
+        board_history(c, r, b);
+    } elif n == 5 and seg[4] == "restore" and m == "POST" {
+        restore(c, r, b, u);
+    } elif n == 5 and seg[4] == "images" and m == "POST" {
+        upload_image(c, r, b);
+    } elif n >= 5
+        and seg[4] in ["events", "cursor", "shapes", "comments", "history", "restore", "images"]
+    {
         fail(c, 405, "method not allowed");
     } else {
         fail(c, 404, "no such endpoint");
@@ -634,6 +772,10 @@ impl static_file(c: Conn, r: Req) {
         return;
     }
     p = r.path;
+    if p.startswith("/images/") {
+        serve_image(c, r);
+        return;
+    }
     if p == "/" or p.startswith("/boards/") {
         p = "/index.html";
     }
@@ -669,7 +811,7 @@ impl housekeeping {
             if now - c.sent > 15.0 and not c.out {
                 push(c, ping);
             }
-        } elif now - c.seen > (60.0 if len(c.inbuf) > 0 else 600.0) and not c.out {
+        } elif now - c.seen > (60.0 if len(c.inbuf) > 0 or c.drain > 0 else 600.0) and not c.out {
             close_conn(c);
         }
     }

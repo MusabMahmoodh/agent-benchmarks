@@ -3,31 +3,32 @@ import { reconcile } from "./checkout";
 
 type G = typeof globalThis & { __dropSweeper?: boolean };
 
-/** Expires overdue holds and frees their seats; runs in every replica, rows are shared out with SKIP LOCKED. */
+/** Expires overdue holds and gives back their seats, stock and limit; one replica at a time does it (advisory lock). */
 export async function sweepOnce(): Promise<number> {
   let total = 0;
   for (let i = 0; i < 20; i++) {
-    const r = await q(
-      `WITH ex AS (
-         UPDATE holds SET status = 'expired'
-          WHERE id IN (SELECT id FROM holds WHERE status = 'active' AND expires_at <= now() AND pay_lease_until IS NULL
-                        ORDER BY expires_at LIMIT 2000 FOR UPDATE SKIP LOCKED)
-          RETURNING id)
-       DELETE FROM seat_claims c USING ex WHERE c.hold_id = ex.id AND NOT c.sold`);
-    total += r.rowCount || 0;
-    if ((r.rowCount || 0) < 2000) break;
+    const n = (await q("SELECT expire_holds() AS n")).rows[0].n as number;
+    total += n;
+    if (n < 2000) break;
   }
   return total;
+}
+
+function every(ms: number, what: string, fn: () => Promise<unknown>) {
+  let busy = false;
+  setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try { await fn(); } catch (e) { console.error(what, String(e)); } finally { busy = false; }
+  }, ms);
 }
 
 export function startSweeper() {
   const g = globalThis as G;
   if (g.__dropSweeper) return;
   g.__dropSweeper = true;
-  let busy = false;
-  setInterval(async () => {
-    if (busy) return;
-    busy = true;
-    try { await sweepOnce(); await reconcile(); } catch (e) { console.error("sweeper", String(e)); } finally { busy = false; }
-  }, 1000);
+  every(500, "sweeper", sweepOnce);
+  every(1000, "reconciler", reconcile);
+  // waiting-room admission: the database decides whether a batch is due, so the rate does not depend on how many replicas ask
+  every(100, "admission", () => q("SELECT admit_tick()"));
 }

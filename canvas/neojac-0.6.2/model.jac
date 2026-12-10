@@ -1,6 +1,7 @@
 import json;
 import math;
 import socket;
+import time;
 
 obj Bad(Exception) {}
 
@@ -23,9 +24,18 @@ obj Shape {
         frame: str = "",
         version: int = 1,
         ord: int = 0,
-        js: str = "";
+        js: str = "",
+        image: str = "";
 
     def render;
+
+    def same(o: Shape) -> bool;
+}
+
+obj Comment {
+    has id: str,
+        shape: str,
+        js: str;
 }
 
 obj Req {
@@ -48,6 +58,7 @@ obj Conn {
         dirty: bool = False,
         closed: bool = False,
         close_after: bool = False,
+        drain: int = 0,
         board: Board | None = None,
         uid: str = "",
         seen: float = 0.0,
@@ -62,12 +73,17 @@ obj Board {
         shapes: dict[str, Shape] = {},
         subs: list[Conn] = [],
         used: float = 0.0,
-        snap: bytes | None = None;
+        snap: bytes | None = None,
+        comments: list[Comment] = [];
 }
 
 glob dirty: list[Conn] = [];
 
 def fnum(v: float) -> str;
+
+def shape_from(d: any, ord: int, js: str) -> Shape;
+
+def iso(t: float) -> str;
 
 def push(c: Conn, data: bytes);
 
