@@ -29,6 +29,11 @@ const MESSAGES: Record<string, string> = {
   not_admitted: "It is not your turn yet: join the waiting room and wait to be let in.",
   invalid_quantity: "Pick between 1 and 8 tickets.",
   invalid_seats: "Pick between 1 and 8 seats.",
+  above_cap: "That price is above the resale cap for this event.",
+  already_listed: "This ticket is already listed.",
+  sold: "This listing is no longer available.",
+  own_listing: "This is your own listing.",
+  invalid_price: "Enter a valid price.",
   payment_in_progress: "A payment for this hold is still in progress.",
 };
 export const explain = (code?: string) => (code && MESSAGES[code]) || (code ? `Something went wrong (${code}).` : "Something went wrong.");

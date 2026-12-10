@@ -4,7 +4,12 @@
 // answers to this client's own requests when they are newer). The user's own edits that the server has
 // not answered yet sit in `queue` and are drawn on top (`view()`), so the page shows them at once; they
 // are sent one at a time, in order, and retried until the server answers.
-import { api, newId } from "./client";
+//
+// Offline (no network, or no server) nothing else changes: the edits go on collecting in `queue`, which is
+// also kept in sessionStorage so that it survives the page reloading itself onto a new build. Every queued
+// edit carries an opId; when one is sent again because its answer never came, the server sees the opId and
+// does not apply it a second time.
+import { api, newId, BUILD_ID } from "./client";
 
 export type Shape = { id: string; type: string; x: number; y: number; w: number; h: number; text: string; color: string; frameId: string | null; version: number; imageId?: string };
 export type Comment = { id: string; shapeId: string; text: string; author: { id: string; username: string }; createdAt: string };
@@ -35,7 +40,17 @@ export class BoardStore {
   private timers: ReturnType<typeof setInterval>[] = [];
   private viewCache: Shape[] | null = null;
 
-  constructor(public boardId: string, private token: string, private onUnauthorized: () => void) {}
+  private qKey: string;
+  private newBuildAt = 0;                    // when the server was first seen to run another build than this page
+  private lastInput = 0; private buttonDown = false;
+  private unlisten: (() => void)[] = [];
+
+  constructor(public boardId: string, private token: string, private onUnauthorized: () => void, userId = "") {
+    this.qKey = `canvas.queue.${boardId}.${userId}`;
+    try { const q = JSON.parse(sessionStorage.getItem(this.qKey) || "[]"); if (Array.isArray(q)) this.queue = q.filter((o) => o && o.opId && o.id && o.kind); } catch {}
+  }
+  /** The queue as it is now, written where a reload of the page finds it. */
+  private save() { try { if (this.queue.length) sessionStorage.setItem(this.qKey, JSON.stringify(this.queue)); else sessionStorage.removeItem(this.qKey); } catch {} }
 
   subscribe(fn: () => void) { this.listeners.add(fn); return () => { this.listeners.delete(fn); }; }
   private changed() {
@@ -53,10 +68,49 @@ export class BoardStore {
       const now = Date.now(); let any = false;
       for (const [k, c] of this.cursors) if (now - c.t > 30000) { this.cursors.delete(k); any = true; }
       if (any) this.changed();
-      if (this.abort && this.lastData && now - this.lastData > 40000) this.abort.abort();      // a silent stream: reconnect
+      if (this.abort && this.lastData && now - this.lastData > 25000) this.abort.abort();      // a silent stream: reconnect
+      if (this.online) this.checkBuild();
     }, 5000));
+    this.timers.push(setInterval(() => this.maybeReload(), 500));
+    const on = (t: string, f: (e: Event) => void) => { window.addEventListener(t, f, true); this.unlisten.push(() => window.removeEventListener(t, f, true)); };
+    on("offline", () => { this.setOnline(false); this.abort?.abort(); });                    // the browser knows the network is gone
+    on("online", () => { this.wake?.(); });
+    const input = (e: Event) => { this.lastInput = Date.now(); if (e.type === "mousedown") this.buttonDown = true; else if (e.type === "mouseup") this.buttonDown = false; };
+    for (const t of ["mousedown", "mouseup", "mousemove", "keydown", "input", "wheel"]) on(t, input);
+    on("pagehide", () => this.save());
+    if (this.queue.length) this.changed();
   }
-  stop() { this.closed = true; this.abort?.abort(); for (const t of this.timers) clearInterval(t); }
+  stop() { this.closed = true; this.abort?.abort(); for (const t of this.timers) clearInterval(t); for (const u of this.unlisten) u(); this.save(); }
+
+  // ---------- a new build ----------
+  /** Asks the server which build it runs. Another one than this page's: the page will move to it (maybeReload). */
+  private checking = false;
+  private async checkBuild() {
+    if (this.checking || this.closed) return; this.checking = true;
+    try {
+      const r = await api("GET", "/healthz", undefined, "", 5000);
+      const b = r.status === 200 && r.json && typeof r.json.build === "string" ? r.json.build : null;
+      if (b === null) return;
+      if (b !== BUILD_ID) { if (!this.newBuildAt) this.newBuildAt = Date.now(); } else this.newBuildAt = 0;
+    } finally { this.checking = false; }
+  }
+  /** Reloads the page onto the new build: not in the middle of what the user is doing, but within 20 seconds anyway. The queue is kept. */
+  private reloading = false;
+  private maybeReload() {
+    if (!this.newBuildAt || this.reloading || this.closed) return;
+    const now = Date.now(), since = now - this.newBuildAt;
+    if (since < 4000) return;
+    const idle = !this.buttonDown && now - this.lastInput >= 3000;
+    if (!idle && since < 20000) return;
+    this.reloading = true;
+    // only when the new server really answers: a reload into nothing would lose the page
+    api("GET", "/healthz", undefined, "", 4000).then((r) => {
+      if (this.closed) return;
+      if (r.status !== 200 || !r.json || r.json.build === BUILD_ID) { this.reloading = false; if (r.status === 200 && r.json) this.newBuildAt = 0; return; }
+      this.save();
+      window.location.reload();
+    });
+  }
 
   private async load(): Promise<boolean> {
     const r = await api("GET", `/api/boards/${this.boardId}`, undefined, this.token, 60000);
@@ -129,7 +183,7 @@ export class BoardStore {
         const ac = (this.abort = new AbortController());
         let hello = false;
         // Some proxies hold event streams back. When no event comes, keep the board fresh by loading it.
-        const fallback = setTimeout(() => { if (!hello && !this.closed) poll = setInterval(async () => { if (!hello && (await this.load())) { this.setOnline(true); this.pump(); this.loadComments(); } }, 1500); }, 3000);
+        const fallback = setTimeout(() => { if (!hello && !this.closed) poll = setInterval(async () => { if (!hello && (await this.load())) { this.setOnline(true); this.wake?.(); this.pump(); this.loadComments(); this.checkBuild(); } }, 1500); }, 3000);
         try {
           const r = await fetch(`/api/boards/${this.boardId}/events?since=${this.seq}`, { headers: { authorization: "Bearer " + this.token, accept: "text/event-stream" }, signal: ac.signal, cache: "no-store" });
           if (r.status === 401) { this.onUnauthorized(); return; }
@@ -146,7 +200,7 @@ export class BoardStore {
               for (const line of block.split("\n")) {
                 if (!line.startsWith("data:")) continue;
                 let ev: any; try { ev = JSON.parse(line.slice(5)); } catch { continue; }
-                if (ev.kind === "hello") { hello = true; if (poll) { clearInterval(poll); poll = null; } this.setOnline(true); this.pump(); this.loadComments(); }
+                if (ev.kind === "hello") { hello = true; if (poll) { clearInterval(poll); poll = null; } this.setOnline(true); this.wake?.(); this.pump(); this.loadComments(); this.checkBuild(); }
                 else if (!this.apply(ev)) resync = true;
               }
             }
@@ -206,11 +260,14 @@ export class BoardStore {
   }
   patch(id: string, fields: Partial<Shape>) {
     const last = this.queue[this.queue.length - 1];
-    if (last && last.kind === "patch" && last.id === id && !(this.sending && this.queue.length === 1)) { last.fields = { ...last.fields, ...fields }; this.changed(); this.pump(); return; }
+    if (last && last.kind === "patch" && last.id === id && !(this.sending && this.queue.length === 1)) { last.fields = { ...last.fields, ...fields }; this.save(); this.changed(); this.pump(); return; }
     this.push({ opId: newId("op"), kind: "patch", id, fields });
   }
   remove(id: string) { this.push({ opId: newId("op"), kind: "delete", id }); }
-  private push(op: Op) { this.queue.push(op); this.changed(); this.pump(); }
+  private push(op: Op) { this.queue.push(op); this.save(); this.changed(); this.pump(); }
+  private wake: (() => void) | null = null;
+  /** Waits before an edit without an answer is sent again; ends early when the connection is back. */
+  private pause(ms: number) { return new Promise<void>((r) => { const t = setTimeout(() => { this.wake = null; r(); }, ms); this.wake = () => { clearTimeout(t); this.wake = null; r(); }; }); }
 
   /** Sends the queued edits one at a time, in order; an edit without an answer is sent again. */
   private async pump() {
@@ -220,17 +277,17 @@ export class BoardStore {
       while (this.queue.length && !this.closed) {
         const op = this.queue[0], base = `/api/boards/${this.boardId}/shapes`;
         let r;
-        if (op.kind === "create") { const { version: _v, ...body } = op.shape; void _v; r = await api("POST", base, { ...body, opId: op.opId }, this.token); }
-        else if (op.kind === "patch") r = await api("PATCH", `${base}/${op.id}`, { ...op.fields, opId: op.opId }, this.token);
+        if (op.kind === "create") { const { version: _v, ...body } = op.shape; void _v; r = await api("POST", base, { ...body, opId: op.opId }, this.token, 15000, ONCE); }
+        else if (op.kind === "patch") r = await api("PATCH", `${base}/${op.id}`, { ...op.fields, opId: op.opId }, this.token, 15000, ONCE);
         else r = await api("DELETE", `${base}/${op.id}`, undefined, this.token);
-        if (r.status === 0 || r.status >= 500 || r.status === 429) { await sleep(1000); continue; }       // no answer: try again
+        if (r.status === 0 || r.status >= 500 || r.status === 429) { await this.pause(1000); continue; }       // no answer: try again (the server knows the opId)
         if (r.status === 401) { this.onUnauthorized(); return; }
         if (r.status === 200 || r.status === 201) this.answer(r.json);
         else if (r.status === 204) { this.shapes.delete(op.id); this.gone.add(op.id); }
-        else if (r.status === 404) { if (op.kind !== "create") { this.shapes.delete(op.id); this.gone.add(op.id); } else this.setError("This board does not exist."); }
+        else if (r.status === 404) { if (op.kind !== "create") { this.shapes.delete(op.id); this.gone.add(op.id); } else if (r.json?.error === "no such shape") this.gone.add(op.id); else this.setError("This board does not exist."); }
         else if (r.status === 400 && op.kind === "patch" && op.fields.frameId) { const { frameId: _f, ...rest } = op.fields; void _f; op.fields = { ...rest, frameId: null }; continue; }   // its frame is gone
         else this.setError(r.json?.error || `the change was refused (${r.status})`);
-        this.queue.shift(); this.changed();
+        this.queue.shift(); this.save(); this.changed();
       }
     } finally { this.sending = false; }
   }
@@ -246,3 +303,4 @@ export class BoardStore {
   }
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const ONCE = { "x-op-once": "1" };

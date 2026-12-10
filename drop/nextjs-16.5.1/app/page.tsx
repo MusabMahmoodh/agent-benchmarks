@@ -5,25 +5,60 @@ import { call, explain, money, type User } from "@/lib/client";
 import { AuthForms, Shell, useSession } from "./Shell";
 
 type Ev = { id: number; name: string; startsAt: string; priceCents: number };
-type Order = { orderId: string; eventId: number; seats: string[]; amountCents: number; createdAt: string };
+type Order = { orderId: string; eventId: number; seats?: string[]; quantity?: number; ticketId?: string; amountCents: number; createdAt: string };
+type Ticket = { ticketId: string; eventId: number; seat: string | null; status: "owned" | "listed"; faceCents?: number; listingId?: string; priceCents?: number };
+
+function TicketRow({ t, eventName, onChange }: { t: Ticket; eventName: string; onChange: () => void }) {
+  const [price, setPrice] = useState(((t.faceCents || 0) / 100).toFixed(2));
+  const [error, setError] = useState(""); const [busy, setBusy] = useState(false);
+  async function act(fn: () => Promise<{ status: number; json: { error?: string } }>) {
+    if (busy) return;
+    setBusy(true); setError("");
+    const r = await fn();
+    setBusy(false);
+    if (r.status >= 200 && r.status < 300) onChange(); else setError(explain(r.json.error));
+  }
+  return (
+    <tr data-testid="ticket" data-ticket-id={t.ticketId} data-status={t.status}>
+      <td><Link href={`/events/${t.eventId}`}>{eventName}</Link></td>
+      <td>{t.seat || "General admission"}</td>
+      <td>{t.status === "listed" ? `Listed for ${money(t.priceCents || 0)}` : "Owned"}</td>
+      <td>
+        {t.status === "listed" ? (
+          <button className="secondary" data-testid="listing-withdraw" disabled={busy} onClick={() => act(() => call("DELETE", `/api/listings/${t.listingId}`))}>Withdraw</button>
+        ) : (
+          <span className="bar">
+            <input data-testid="listing-price" aria-label="Resale price in dollars" style={{ width: 90 }} inputMode="decimal" value={price} onChange={(e) => setPrice(e.target.value)} />
+            <button className="secondary" data-testid="listing-create" disabled={busy}
+              onClick={() => act(() => call("POST", `/api/tickets/${t.ticketId}/listings`, { priceCents: Math.round(Number(price) * 100) }))}>Resell</button>
+          </span>
+        )}
+        {error ? <div className="error" role="alert">{error}</div> : null}
+      </td>
+    </tr>
+  );
+}
 
 export default function Home() {
   const { me, setMe, logout } = useSession();
   const [events, setEvents] = useState<Ev[] | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
+  const [tickets, setTickets] = useState<Ticket[]>([]);
+  const [tick, setTick] = useState(0);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    if (!me) { setEvents(null); setOrders([]); return; }
+    if (!me) { setEvents(null); setOrders([]); setTickets([]); return; }
     let live = true;
     (async () => {
-      const [e, o] = await Promise.all([call<{ events: Ev[] }>("GET", "/api/events"), call<{ orders: Order[] }>("GET", "/api/me/orders")]);
+      const [e, o, t] = await Promise.all([call<{ events: Ev[] }>("GET", "/api/events"), call<{ orders: Order[] }>("GET", "/api/me/orders"), call<{ tickets: Ticket[] }>("GET", "/api/me/tickets")]);
       if (!live) return;
       if (e.status === 200) { setEvents(e.json.events); setError(""); } else setError(explain(e.json.error));
       if (o.status === 200) setOrders(o.json.orders);
+      if (t.status === 200) setTickets(t.json.tickets);
     })();
     return () => { live = false; };
-  }, [me]);
+  }, [me, tick]);
 
   const names = new Map((events || []).map((e) => [e.id, e.name]));
   return (
@@ -54,6 +89,18 @@ export default function Home() {
               ))}
             </ul>
           </div>
+          {tickets.length ? (
+            <div className="card">
+              <h2>Your tickets</h2>
+              <p className="muted">You can resell a ticket for at most the event's price cap.</p>
+              <table data-testid="ticket-list">
+                <thead><tr><th>Event</th><th>Seat</th><th>Status</th><th>Resale</th></tr></thead>
+                <tbody>
+                  {tickets.map((t) => <TicketRow key={t.ticketId + t.status} t={t} eventName={names.get(t.eventId) || `Event ${t.eventId}`} onChange={() => setTick((x) => x + 1)} />)}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
           {orders.length ? (
             <div className="card">
               <h2>Your orders</h2>
@@ -64,7 +111,7 @@ export default function Home() {
                     <tr key={o.orderId}>
                       <td><code>{o.orderId}</code></td>
                       <td><Link href={`/events/${o.eventId}`}>{names.get(o.eventId) || `Event ${o.eventId}`}</Link></td>
-                      <td>{o.seats.join(", ")}</td><td>{money(o.amountCents)}</td><td>{new Date(o.createdAt).toLocaleString()}</td>
+                      <td>{o.seats && o.seats.length ? o.seats.join(", ") : `${o.quantity || 1} ticket${(o.quantity || 1) === 1 ? "" : "s"}`}{o.ticketId ? " (resale)" : ""}</td><td>{money(o.amountCents)}</td><td>{new Date(o.createdAt).toLocaleString()}</td>
                     </tr>
                   ))}
                 </tbody>

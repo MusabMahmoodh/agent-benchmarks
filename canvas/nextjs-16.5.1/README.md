@@ -8,21 +8,24 @@ in front of it (`server/`) answers the JSON API and the event streams and holds 
 ```
 cd /work/app
 npm install
-npm run build        # next build, then tsc for server/ -> dist/
-/work/start.sh       # starts `node dist/index.js` in the background on 0.0.0.0:8080
+/work/deploy.sh      # builds a release and replaces the running instance with it (or starts the first one)
+/work/start.sh       # starts the newest release in the background on 0.0.0.0:8080, when nothing is running
 ```
 
-`start.sh` returns once `GET /healthz` answers (and builds first if there is no build yet). Environment:
-`PORT` (8080), `CANVAS_DATA` (the data directory, `/work/app/data`), `ADMIN_TOKEN_FILE` (`/work/ADMIN_TOKEN`).
-The app needs no other service.
+A build never happens in place. `scripts/build-release.sh` copies the sources to `releases/<time>/`, runs
+`next build` and `tsc` there (the release uses `/work/app/node_modules`) and prints the directory;
+`releases/current` is a link to the release that runs. `start.sh` returns once `GET /healthz` answers (and
+builds a release first if there is none). Environment: `PORT` (8080), `CANVAS_DATA` (the data directory,
+`/work/app/data`), `CANVAS_APP_DIR` (the release directory), `ADMIN_TOKEN_FILE` (`/work/ADMIN_TOKEN`). The app
+needs no other service.
 
 ## Layout
 
-- `server/index.ts`: HTTP server, routing, validation, the shape operations. Everything that is not
-  `/api/*` or `/healthz` goes to Next.js.
+- `server/index.ts`: HTTP server, routing, validation, the shape operations, start and stop (the handoff
+  between two instances). Everything that is not `/api/*` or `/healthz` goes to Next.js.
 - `server/store.ts`: users, tokens, boards, the per-board change log, snapshots, event streams.
 - `app/`, `components/`, `lib/`: the browser UI. `lib/boardStore.ts` is the browser's copy of a board:
-  load, event stream, and the queue of the user's own edits.
+  load, event stream, and the queue of the user's own edits. `lib/exportPng.ts` draws the PNG export.
 
 ## Storage
 
@@ -70,6 +73,44 @@ page falls back to loading the board every 1.5 s.
 In the browser the user's own edits are drawn at once and put in a queue that is sent one request at a
 time, in order; a request without an answer is sent again (creates carry a client-chosen id, so a repeat
 creates nothing twice). A move or resize is sent when the drag ends.
+
+## Offline edits, PNG export, deploys, load (change 3)
+
+- **Offline edits.** The page never waits for the server to show an edit: every create, move, resize, text
+  change and delete goes into the store's queue and is drawn on top of the server's shapes. The queue is sent
+  one request at a time, in order; while there is no answer (no network, no server) the head of the queue is
+  tried again every second and at once when the stream is back. `connection-status` is `online` while the
+  event stream is open and `offline` otherwise (the browser's own `offline` event cuts the stream at once);
+  `pending-count` is the length of the queue. Queued changes are sent as `PATCH` without `baseVersion`, so
+  they apply field by field and a peer's change to another field stays; a queued edit to a shape that was
+  deleted meanwhile gets 404 and is dropped. When the stream reconnects with `?since=<last seq>` the page
+  gets what it missed, and once the queue is empty it shows the server's shapes alone.
+- **Exactly once.** Every queued edit has an `opId` and is sent with the header `X-Op-Once`. The server
+  remembers the `opId`s of each board's last few thousand changes (they are in the log and the snapshot, so
+  also across a restart); a request with that header whose `opId` was already applied is answered with the
+  shape as it is and changes nothing. Creates carry a client-made id as well. Without the header an `opId`
+  is only passed on in the events, as before.
+- **PNG export** (`export-png`) is drawn in the browser on a canvas from the page's shapes: white
+  background, frames first, every shape at its position and size in its color, one unit to one pixel,
+  cropped to the box around all shapes plus 20 units, scaled down when a side would pass 4,096 pixels.
+- **Deploys.** `/work/deploy.sh` builds a new release next to the running one (the old instance serves
+  meanwhile), then starts the new instance. That one prepares Next.js, sends the old instance `SIGTERM` and
+  waits until the process is gone; only then does it read the data and open the port. The old instance, on
+  `SIGTERM`, stops accepting connections, answers the requests it already has, ends every event stream and
+  exits. So only one process ever writes the data, every change that was answered is in the log the new
+  instance reads (`seq` goes on from there), and the gap without a server is well under a second. Clients
+  whose stream ended reconnect with `?since`. If the build fails, or the new instance does not come up,
+  the old release keeps (or is started again and) serving.
+- **The page and a new build.** `BUILD_ID` is compiled into the frontend (`build-id`) and `GET /healthz`
+  answers `{ok, build, pid}`. The page asks whenever its stream (re)connects and every 5 seconds; when the
+  server runs another build, the page reloads itself onto it: after the user has been idle for 3 seconds,
+  at the latest 20 seconds after it noticed. The queue of unsent edits is kept in `sessionStorage`, so the
+  reloaded page goes on sending it; an edit that was in flight is sent again with the same `opId`.
+- **Load.** One process holds the boards; a change is one synchronous step (apply, append to the log, write
+  the event to each stream of the board). Per open stream the server keeps only the response object; the
+  per-board memory (the last 2,048 changes as strings, the recent `opId`s) is bounded, and boards nobody
+  has open are dropped from memory after five minutes. A large board is snapshotted less often (every
+  max(5,000, number of shapes) changes), because a snapshot costs time in proportion to the board.
 
 ## Conflict rule
 

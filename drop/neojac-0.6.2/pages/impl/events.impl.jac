@@ -22,6 +22,8 @@ impl page(id: str) -> JsxPage {
     has queue_place: int = 0;
     has quantity: int = 1;
     has limit: int = 8;
+    has listings: list[any] = [];
+    has resale_note: str = "";
     has ticker: Ref[any] = Ref(None);
     has poller: Ref[any] = Ref(None);
 
@@ -71,7 +73,9 @@ impl page(id: str) -> JsxPage {
             return "";
         }
         if queue_state == "waiting" {
-            return "You are in the waiting room, at place " + str(queue_place) + ". Keep this page open.";
+            return "You are in the waiting room, at place "
+                + str(queue_place)
+                + ". Keep this page open.";
         }
         if queue_state == "admitted" {
             return "It is your turn: you can reserve now.";
@@ -282,10 +286,38 @@ impl page(id: str) -> JsxPage {
         working = False;
     }
 
+    async def load_listings {
+        r: ApiResult = await call_api("GET", "/api/events/" + id + "/listings");
+        if r.status == 200 {
+            found: list[any] = r.data["listings"];
+            listings = found;
+        }
+    }
+
+    async def buy_resale(lid: str) {
+        if working {
+            return;
+        }
+        working = True;
+        error = "";
+        resale_note = "";
+        r: ApiResult = await call_api("POST", "/api/listings/" + lid + "/buy");
+        if r.status == 201 {
+            resale_note = "Bought: order " + str(r.data["orderId"]) + ". See My tickets.";
+        } elif r.status == 401 {
+            lost_session();
+        } else {
+            error = explain(r);
+        }
+        await load_listings();
+        working = False;
+    }
+
     async def refresh {
         if not working {
             await load_seats();
             await load_event();
+            await load_listings();
             if queue_state == "waiting" {
                 await load_queue(False);
             }
@@ -299,6 +331,7 @@ impl page(id: str) -> JsxPage {
         await load_queue(True);
         await restore_hold();
         await load_seats();
+        await load_listings();
     }
 
     can with exit {
@@ -314,10 +347,10 @@ impl page(id: str) -> JsxPage {
         <p class="error" data-testid="error" role="alert">{error}</p>
         <div class="actions">
             {(<span class="timer">
-                    <button type="button" data-testid="quantity-less" onClick={fewer}>−</button>
-                    <span data-testid="quantity"> {quantity} </span>
-                    <button type="button" data-testid="quantity-more" onClick={more}>+</button>
-                </span>)
+                <button type="button" data-testid="quantity-less" onClick={fewer}>−</button>
+                <span data-testid="quantity"> {quantity} </span>
+                <button type="button" data-testid="quantity-more" onClick={more}>+</button>
+            </span>)
                 if mode == "ga"
                 else None}
             <button type="button" data-testid="reserve" onClick={reserve}>Reserve {quantity
@@ -364,5 +397,27 @@ impl page(id: str) -> JsxPage {
                 for rk in rows
             ]}
         </div>
+        {(<section class="resale-box">
+            <h2>Resale</h2>
+            <p class="confirmed" data-testid="resale-confirmation">{resale_note}</p>
+            <ul class="events" data-testid="listing-list">
+                {[
+                    <li class="ticket" data-testid="listing-item">
+                        <span class="when">
+                            {str(l["seat"]) if l["seat"] is not None else "General admission"}
+                        </span>
+                        <span class="price">{money(int(l["priceCents"]))}</span>
+                        <button
+                            type="button"
+                            data-testid="listing-buy"
+                            onClick={lambda { buy_resale(str(l["listingId"])) }}
+                        >Buy</button>
+                    </li>
+                    for l in listings
+                ]}
+            </ul>
+        </section>)
+            if len(listings) > 0 or resale_note != ""
+            else None}
     </main>;
 }

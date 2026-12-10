@@ -28,6 +28,7 @@ export type Board = {
   index: [number, number][];                   // [seq, byte offset of the line after it], sparse, from [0, 0]
   comments: Comment[];                         // oldest first
   dead: Map<string, number>;                   // deleted shape id -> the highest version it ever had
+  ops: Map<string, number>;                    // the opIds of the last changes -> seq: a request sent again is not applied again
   ckpts: number[];                             // seqs of the checkpoints kept on disk (old snapshots), ascending
   fd: number; logSize: number; snapSeq: number; lastUsed: number;
 };
@@ -35,6 +36,7 @@ export type Board = {
 const TAIL_MAX = 1024;
 const SNAP_EVERY = 5000;
 const INDEX_EVERY = 256;
+const OPS_MAX = 4096;
 const IMAGE_DIR = path.join(DATA_DIR, "images");
 export const images = new Map<string, string>();       // image id -> content type
 const MAX_BUFFERED = 16 * 1024 * 1024;
@@ -72,7 +74,7 @@ export function init() {
   }
   metaFd = fs.openSync(META_LOG, "a");
   setInterval(housekeeping, 30000).unref();
-  setInterval(heartbeat, 15000).unref();
+  setInterval(heartbeat, 10000).unref();
 }
 function addBoardMeta(m: BoardMeta) {
   boardMeta.set(m.id, m);
@@ -151,7 +153,7 @@ export function getBoard(id: string): Board | undefined {
   let b = loaded.get(id);
   if (b) { b.lastUsed = Date.now(); return b; }
   if (!boardMeta.has(id)) return undefined;
-  b = { id, seq: 0, shapes: new Map(), children: new Map(), subs: new Set(), tail: [], tailStart: 1, index: [[0, 0]], comments: [], dead: new Map(), ckpts: [], fd: -1, logSize: 0, snapSeq: 0, lastUsed: Date.now() };
+  b = { id, seq: 0, shapes: new Map(), children: new Map(), subs: new Set(), tail: [], tailStart: 1, index: [[0, 0]], comments: [], dead: new Map(), ops: new Map(), ckpts: [], fd: -1, logSize: 0, snapSeq: 0, lastUsed: Date.now() };
   const file = logPath(id);
   let size = 0; try { size = fs.statSync(file).size; } catch {}
   let from = 0;
@@ -161,7 +163,7 @@ export function getBoard(id: string): Board | undefined {
       // a snapshot from before the history index existed has no `index`: the log is then read from its start
       if (snap && snap.offset <= size && Array.isArray(snap.shapes) && Array.isArray(snap.index)) {
         for (const s of snap.shapes) { b.shapes.set(s.id, s); link(b, s); }
-        b.comments = snap.comments || []; b.dead = new Map(snap.dead || []); b.ckpts = snap.ckpts || [];
+        b.comments = snap.comments || []; b.dead = new Map(snap.dead || []); b.ops = new Map(snap.ops || []); b.ckpts = snap.ckpts || [];
         b.index = snap.index; if (b.index[b.index.length - 1][0] !== snap.seq) b.index.push([snap.seq, snap.offset]);
         b.seq = b.snapSeq = snap.seq; from = snap.offset; b.tailStart = snap.seq + 1;
       }
@@ -174,7 +176,7 @@ export function getBoard(id: string): Board | undefined {
       const line = buf.toString("utf8", pos, nl); pos = nl + 1;
       let ev: any; try { ev = JSON.parse(line); } catch { continue; }
       applyEvent(b, ev); if (ev.kind === "comment") continue;
-      b.seq = ev.seq; b.tail.push(line);
+      b.seq = ev.seq; b.tail.push(line); if (typeof ev.opId === "string") noteOp(b, ev.opId, ev.seq);
       if (b.seq % INDEX_EVERY === 0) b.index.push([b.seq, from + pos]);
     }
     if (from + pos !== size) fs.truncateSync(file, from + pos);     // a torn last line
@@ -184,11 +186,17 @@ export function getBoard(id: string): Board | undefined {
   b.logSize = size;
   b.fd = fs.openSync(file, "a");
   loaded.set(id, b);
-  if (b.seq - b.snapSeq >= SNAP_EVERY) { try { snapshot(b); } catch {} }
+  if (b.seq - b.snapSeq >= snapEvery(b)) { try { snapshot(b); } catch {} }
   return b;
+}
+export function noteOp(b: Board, opId: string, seq: number) {
+  b.ops.set(opId, seq);
+  if (b.ops.size > OPS_MAX * 2) { let n = b.ops.size - OPS_MAX; for (const k of b.ops.keys()) { if (n-- <= 0) break; b.ops.delete(k); } }
 }
 function trimTail(b: Board) { if (b.tail.length > TAIL_MAX * 2) { const cut = b.tail.length - TAIL_MAX; b.tail = b.tail.slice(cut); b.tailStart += cut; } }
 
+// a large board is written out less often: a snapshot costs time in proportion to the board
+const snapEvery = (b: Board) => Math.max(SNAP_EVERY, b.shapes.size);
 function snapshot(b: Board) {
   if (b.snapSeq === b.seq) return;
   const tmp = snapPath(b.id) + ".tmp";
@@ -198,7 +206,7 @@ function snapshot(b: Board) {
   if (b.snapSeq > 0) { try { fs.renameSync(snapPath(b.id), ckptPath(b.id, b.snapSeq)); ck = b.snapSeq; } catch {} }
   if (ck) b.ckpts.push(ck);
   if (b.index[b.index.length - 1][0] !== b.seq) b.index.push([b.seq, b.logSize]);
-  fs.writeFileSync(tmp, JSON.stringify({ seq: b.seq, offset: b.logSize, shapes: [...b.shapes.values()], comments: b.comments, dead: [...b.dead], ckpts: b.ckpts, index: b.index }));
+  fs.writeFileSync(tmp, JSON.stringify({ seq: b.seq, offset: b.logSize, shapes: [...b.shapes.values()], comments: b.comments, dead: [...b.dead], ops: [...b.ops].slice(-OPS_MAX), ckpts: b.ckpts, index: b.index }));
   fs.renameSync(tmp, snapPath(b.id)); b.snapSeq = b.seq;
 }
 function housekeeping() {
@@ -210,7 +218,15 @@ function housekeeping() {
   }
   try { fs.fsync(metaFd, () => {}); } catch {}
 }
-export function shutdown() { for (const b of loaded.values()) { try { fs.fsyncSync(b.fd); } catch {} } try { fs.fsyncSync(metaFd); } catch {} }
+/** Ends every event stream (the clients reconnect, with ?since, to whoever listens next). */
+export function endStreams() {
+  for (const b of loaded.values()) { for (const sub of b.subs) { try { sub.res.end(); } catch {} } b.subs.clear(); }
+}
+/** Before the process ends. Every change is already in the log files (written before it was answered). */
+export function shutdown(sync: boolean) {
+  if (sync) for (const b of loaded.values()) { try { fs.fsyncSync(b.fd); } catch {} }
+  try { fs.fsyncSync(metaFd); } catch {}
+}
 
 // ---------- changes ----------
 /** Collects the changes one request makes, then stores and sends them together, in order. */
@@ -228,7 +244,8 @@ export class Tx {
     for (const l of lines) { seq++; off += Buffer.byteLength(l) + 1; if (seq % INDEX_EVERY === 0 && b.index[b.index.length - 1][0] < seq) b.index.push([seq, off]); b.tail.push(l); }
     b.logSize = off; trimTail(b);
     if (b.subs.size) send(b, lines.length === 1 ? `data: ${lines[0]}\n\n` : lines.map((l) => `data: ${l}\n\n`).join(""), null);
-    if (b.seq - b.snapSeq >= SNAP_EVERY) { try { snapshot(b); } catch {} }
+    if (this.opId !== undefined) noteOp(b, this.opId, b.seq);
+    if (b.seq - b.snapSeq >= snapEvery(b)) { try { snapshot(b); } catch {} }
   }
 }
 

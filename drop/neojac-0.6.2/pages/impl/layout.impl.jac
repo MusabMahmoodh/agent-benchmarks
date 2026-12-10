@@ -60,6 +60,7 @@ impl layout -> JsxLayout {
         <header class="top">
             <Link to="/">Drop</Link>
             {(<span class="who">
+                <Link to="/tickets" data-testid="my-tickets">My tickets</Link>
                 <span data-testid="current-user">{username}</span>
                 <button type="button" data-testid="logout" onClick={do_logout}>Log out</button>
             </span>)

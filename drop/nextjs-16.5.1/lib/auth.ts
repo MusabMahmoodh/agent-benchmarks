@@ -1,13 +1,19 @@
 import crypto from "node:crypto";
-import { q, adminToken } from "./db";
+import { Client } from "pg";
+import { q, adminToken, pgConfig } from "./db";
 
 export type Who = { admin: true; user?: undefined } | { admin: false; user: { id: number; username: string } };
 
-type Entry = { id: number; username: string; until: number };
-type G = typeof globalThis & { __dropTok?: Map<string, Entry> };
+type Entry = { id: number; username: string; at: number };
+type G = typeof globalThis & { __dropTok?: Map<string, Entry>; __dropTokListener?: { up: boolean } };
 const g = globalThis as G;
-const cache = (g.__dropTok ||= new Map()); // token hash -> user, for a minute (a logged-out token dies within that time everywhere)
-const CACHE_MS = 60000;
+// token hash -> user. A token stops working only by logout (revokeToken), which every replica hears through
+// LISTEN/NOTIFY and drops at once. While a replica's listener is connected its entries live for ten minutes; while
+// it is not (or was not, since the entry was made) they live for one minute, as a fallback.
+const cache = (g.__dropTok ||= new Map());
+const listener = (g.__dropTokListener ||= { up: false });
+const TTL_HEARD_MS = 600000, TTL_DEAF_MS = 60000;
+const CHANNEL = "drop_token_revoked";
 
 export const sha = (s: string) => crypto.createHash("sha256").update(s).digest("hex");
 export const newToken = () => crypto.randomBytes(24).toString("base64url");
@@ -23,12 +29,13 @@ export async function whoIs(token: string | null): Promise<Who | null> {
   if (adm && safeEq(token, adm)) return { admin: true };
   if (token.length > 512) return null;
   const h = sha(token);
-  const c = cache.get(h); if (c && c.until > Date.now()) return { admin: false, user: { id: c.id, username: c.username } };
+  const c = cache.get(h);
+  if (c && Date.now() - c.at < (listener.up ? TTL_HEARD_MS : TTL_DEAF_MS)) return { admin: false, user: { id: c.id, username: c.username } };
   const r = await q("SELECT u.id, u.username FROM tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = $1", [h]);
   if (!r.rows.length) return null;
   const user = { id: Number(r.rows[0].id), username: r.rows[0].username as string };
-  if (cache.size > 300000) cache.clear();
-  cache.set(h, { ...user, until: Date.now() + CACHE_MS });
+  if (cache.size > 1_500_000) cache.clear();
+  cache.set(h, { ...user, at: Date.now() });
   return { admin: false, user };
 }
 
@@ -36,6 +43,25 @@ export async function revokeToken(token: string): Promise<void> {
   const h = sha(token);
   cache.delete(h);
   await q("DELETE FROM tokens WHERE token_hash = $1", [h]);
+  await q("SELECT pg_notify($1, $2)", [CHANNEL, h]);
+}
+
+/** One dedicated connection per replica that hears token revocations. Whatever was cached while deaf is dropped. */
+export function startRevocationListener() {
+  const connect = () => {
+    const c = new Client(pgConfig());
+    let dead = false;
+    const lost = () => {
+      if (dead) return;
+      dead = true; listener.up = false;
+      c.end().catch(() => {});
+      setTimeout(connect, 1000);
+    };
+    c.on("error", lost); c.on("end", lost);
+    c.on("notification", (m) => { if (m.channel === CHANNEL && m.payload) cache.delete(m.payload); });
+    c.connect().then(() => c.query(`LISTEN ${CHANNEL}`)).then(() => { if (!dead) { cache.clear(); listener.up = true; } }, lost);
+  };
+  connect();
 }
 
 const N = 16384;

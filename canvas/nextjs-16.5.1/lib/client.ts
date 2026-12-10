@@ -11,12 +11,12 @@ export function setSession(s: Session | null) {
 
 export type ApiResult = { status: number; json: any };
 /** status 0 means the request got no answer (offline, server away). */
-export async function api(method: string, path: string, body?: unknown, token?: string, timeoutMs = 15000): Promise<ApiResult> {
+export async function api(method: string, path: string, body?: unknown, token?: string, timeoutMs = 15000, extra?: Record<string, string>): Promise<ApiResult> {
   const tok = token ?? getSession()?.token;
   try {
     const r = await fetch(path, {
       method, cache: "no-store", signal: AbortSignal.timeout(timeoutMs),
-      headers: { ...(tok ? { authorization: "Bearer " + tok } : {}), ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+      headers: { ...(tok ? { authorization: "Bearer " + tok } : {}), ...(body !== undefined ? { "content-type": "application/json" } : {}), ...(extra || {}) },
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
     let json: any = null;
@@ -28,3 +28,5 @@ export const newId = (prefix = "s") => {
   const a = new Uint8Array(12); crypto.getRandomValues(a);
   return prefix + "_" + Array.from(a, (b) => b.toString(36).padStart(2, "0")).join("").slice(0, 20);
 };
+/** The name of the build this page's code comes from. */
+export const BUILD_ID = process.env.NEXT_PUBLIC_BUILD_ID || "dev";

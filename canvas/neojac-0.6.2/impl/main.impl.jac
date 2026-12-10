@@ -1,3 +1,22 @@
+impl small_pages {
+    if os.environ.get("CANVAS_SMALL_PAGES", "") != "" {
+        return;
+    }
+    if prctl(41, 1, 0, 0, 0) != 0 {
+        return;
+    }
+    env: dict[str, str] = {};
+    for (k, v) in os.environ.items() {
+        env[k] = v;
+    }
+    env["CANVAS_SMALL_PAGES"] = "1";
+    try {
+        os.execve(os.readlink("/proc/self/exe"), sys.argv, env);
+    } except OSError {
+        return;
+    }
+}
+
 impl on_stop(sig: int, frame: any) {
     stopping = True;
 }
@@ -527,7 +546,7 @@ impl board_history(c: Conn, r: Req, b: Board) {
     send_json(c, 200, '{"changes":[' + ",".join(parts) + "]}");
 }
 
-impl restore(c: Conn, r: Req, b: Board, u: User) {
+impl restore(c: Conn, r: Req, b: Board, u: User, key: str) {
     v: any = body_of(r).get("seq");
     if isinstance(v, bool) or not isinstance(v, float) or v != v or v < 0.0 or v != float(int(v)) {
         raise Bad("seq must be a change number");
@@ -536,7 +555,7 @@ impl restore(c: Conn, r: Req, b: Board, u: User) {
         fail(c, 404, "the board has not reached that change");
         return;
     }
-    finish(c, restore_board(b, u.id, int(v)));
+    finish_op(c, restore_board(b, u.id, int(v)), key);
 }
 
 impl all_comments(c: Conn, b: Board) {
@@ -606,7 +625,10 @@ impl open_stream(c: Conn, r: Req, b: Board, u: User) {
         b"Transfer-Encoding: chunked\r\n"
         b"\r\n",
     );
-    push(c, sse_chunk('{"kind":"hello","seq":' + str(b.seq) + "}"));
+    push(
+        c,
+        sse_chunk('{"kind":"hello","seq":' + str(b.seq) + ',"build":' + json.dumps(build_id) + "}"),
+    );
     if since >= 0 and since < b.seq {
         for data in changes_since(b.id, since) {
             push(c, sse_chunk(data));
@@ -664,6 +686,41 @@ impl finish(c: Conn, o: Outcome) {
     }
 }
 
+impl finish_op(c: Conn, o: Outcome, key: str) {
+    if key != "" and o.status < 300 {
+        keep_op(key);
+    }
+    finish(c, o);
+}
+
+impl repeated(c: Conn, r: Req, b: Board, seg: list[str]) {
+    n = len(seg);
+    m = r.method;
+    if n == 5 and seg[4] == "restore" {
+        send_json(c, 200, '{"seq":' + str(b.seq) + "}");
+    } elif n == 7 {
+        send_json(c, 200, '{"repeated":true}');
+    } elif m == "DELETE" {
+        send(c, 204, b"", "");
+    } else {
+        sid = "";
+        if n == 6 {
+            sid = seg[5];
+        } else {
+            given: any = body_of(r).get("id");
+            if isinstance(given, str) {
+                sid = given;
+            }
+        }
+        s = b.shapes.get(sid);
+        if s is None {
+            fail(c, 404, "no such shape");
+        } else {
+            send_json(c, 200, s.js);
+        }
+    }
+}
+
 impl board_route(c: Conn, r: Req, u: User, seg: list[str]) {
     b = find_board(seg[3]);
     if b is None {
@@ -672,6 +729,24 @@ impl board_route(c: Conn, r: Req, u: User, seg: list[str]) {
     }
     n = len(seg);
     m = r.method;
+    key = "";
+    if m != "GET" and m != "HEAD" {
+        key = r.headers.get("x-op-key", "");
+        if len(key) > 64 {
+            key = "";
+        }
+        if key != "" {
+            key = b.id + "/" + key;
+        }
+        if key != ""
+            and seen_op(key)
+            and n >= 5
+            and (seg[4] == "restore" or (seg[4] == "shapes" and (n != 6 or seg[5] != "bulk")))
+        {
+            repeated(c, r, b, seg);
+            return;
+        }
+    }
     if n == 4 {
         if m == "GET" or m == "HEAD" {
             at = query_int(r.query, "at");
@@ -688,25 +763,25 @@ impl board_route(c: Conn, r: Req, u: User, seg: list[str]) {
     } elif n == 5 and seg[4] == "cursor" and m == "POST" {
         move_cursor(c, r, b, u);
     } elif n == 5 and seg[4] == "shapes" and m == "POST" {
-        finish(c, create_shape(b, u.id, body_of(r)));
+        finish_op(c, create_shape(b, u.id, body_of(r)), key);
     } elif n == 6 and seg[4] == "shapes" and seg[5] == "bulk" and m == "POST" {
         finish(c, bulk_create(b, u.id, body_of(r).get("shapes")));
     } elif n == 6 and seg[4] == "shapes" and m == "PATCH" {
         if seg[5] not in b.shapes {
             fail(c, 404, "no such shape");
         } else {
-            finish(c, patch_shape(b, u.id, seg[5], body_of(r)));
+            finish_op(c, patch_shape(b, u.id, seg[5], body_of(r)), key);
         }
     } elif n == 6 and seg[4] == "shapes" and m == "DELETE" {
-        finish(c, delete_shape(b, u.id, seg[5]));
+        finish_op(c, delete_shape(b, u.id, seg[5]), key);
     } elif n == 7 and seg[4] == "shapes" and seg[6] == "comments" and m == "POST" {
-        finish(c, add_note(b, seg[5], body_of(r).get("text"), user_json(u)));
+        finish_op(c, add_note(b, seg[5], body_of(r).get("text"), user_json(u)), key);
     } elif n == 5 and seg[4] == "comments" and m == "GET" {
         all_comments(c, b);
     } elif n == 5 and seg[4] == "history" and m == "GET" {
         board_history(c, r, b);
     } elif n == 5 and seg[4] == "restore" and m == "POST" {
-        restore(c, r, b, u);
+        restore(c, r, b, u, key);
     } elif n == 5 and seg[4] == "images" and m == "POST" {
         upload_image(c, r, b);
     } elif n >= 5
@@ -722,7 +797,7 @@ impl route(c: Conn, r: Req) {
     p = r.path;
     m = r.method;
     if p == "/healthz" {
-        send_json(c, 200, '{"ok":true}');
+        send_json(c, 200, '{"ok":true,"build":' + json.dumps(build_id) + "}");
         return;
     }
     if not p.startswith("/api/") {
@@ -814,6 +889,10 @@ impl housekeeping {
         } elif now - c.seen > (60.0 if len(c.inbuf) > 0 or c.drain > 0 else 600.0) and not c.out {
             close_conn(c);
         }
+    }
+    if now - pruned > 3600.0 {
+        pruned = now;
+        prune_ops();
     }
     for b in list(boards.values()) {
         if not b.subs and now - b.used > 300.0 {

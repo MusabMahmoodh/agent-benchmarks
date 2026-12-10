@@ -8,9 +8,9 @@ automatic expiry. Written in Jac and built with [neojac](https://github.com/jase
 | Path | What it is |
 |---|---|
 | `archwire.jac`, `jac.toml` | The project: a native space `api` (the server) and a browser space `site` (the UI), served by one app, `drop` |
-| `core.jac`, `impl/core.impl.jac` | Storage and rules: accounts, venues, events, holds, general-admission stock, purchase limits, the waiting room, checkout, expiry, payment recovery |
+| `core.jac`, `impl/core.impl.jac` | Storage and rules: accounts, venues, events, holds, general-admission stock, purchase limits, the waiting room, checkout, tickets and resale, expiry, payment recovery |
 | `svc.jac`, `impl/svc.impl.jac` | HTTP: the app's own server for `/healthz` and everything under `/api/` (below), and the routes |
-| `web.jac`, `pages/`, `ui/`, `site.css` | The browser UI (neojac's `dom` UI plugin: no npm, no bundler) |
+| `web.jac`, `pages/`, `ui/`, `site.css` | The browser UI: events, an event's seat map and resale listings, my tickets (neojac's `dom` UI plugin: no npm, no bundler) |
 | `data/` | The SQLite database `drop.db` (made on first start) |
 | `logs/` | One log per instance, `drop-<port>.log` |
 | `stop.sh` | Stops the instance on `PORT` (default 8080) |
@@ -34,7 +34,8 @@ PORT=8081 /work/start.sh       # another instance on the same data
 PORT=8081 /work/app/stop.sh    # stop that one
 ```
 
-`start.sh` never stops a running instance, and builds the app first only if `dist/` is missing.
+`start.sh` never stops a running instance (on a port that is served already it does nothing),
+and builds the app first only if `dist/` is missing.
 There is no separate database service to start: every instance (replica) opens the same SQLite
 file, so any number of them can run side by side behind a load balancer, and any of them can be
 killed and started again at any time.
@@ -48,8 +49,35 @@ drops connections beyond that. So each instance serves `PORT` itself (`ensure_fr
 the short requests (holds, the waiting room, event and hold lookups, `/healthz`) right there,
 some 15,000 a second. Requests that wait or compute (checkout, sign-up and log-in, the admin
 calls, the seat map, and any write that finds the database's write lock taken) are handed to
-worker threads, at most 256. neojac's server still runs, on a private port (`PORT + 20000` on
-127.0.0.1), and serves the pages: every request that is not `/healthz` or `/api/` is relayed to it.
+worker threads, at most 256. Checkouts and resale purchases, which wait seconds for the payment
+provider, have worker threads of their own (at most 1,536), so slow charges never stand in the
+way of the short requests. `start.sh` raises the limit on open files to 65,536 for this. neojac's server still runs, on a
+private port (`PORT + 20000` on 127.0.0.1), and serves the pages: every request that is not
+`/healthz` or `/api/` is relayed to it.
+
+### The processes of an instance
+
+On this runtime a process runs one thing at a time, and a call into SQLite is one step that no
+other thread of the process can interrupt. So an instance is three processes of the same program,
+in one process group (`kill -9` of the group, or `stop.sh`, ends all three; the second and third
+also end by themselves within a second when the first is gone):
+
+- Two serving processes listen on `PORT` together (`SO_REUSEPORT`; the kernel gives each new
+  connection to one of them). They keep no state of their own beyond the caches named under
+  *Consistency model*, so they are to each other what two replicas are. `DROP_FRONTS=1` runs one.
+- The helper listens on a private port (`PORT + 25000` on 127.0.0.1). The serving processes pass
+  it the seat maps of large events (more than 2,000 seats; a 50,000-seat map takes it some 80 ms,
+  in one SQL statement), and it alone checkpoints the database's write-ahead log: every half
+  second without stopping anyone, and, when the log has grown to 1.5 GB (`DROP_WAL_MB`), once
+  with the writers held so that the log starts again from empty. That one costs the writers one
+  to three seconds on this machine's disk (an `fsync` of scattered pages; requests that write
+  wait for it, reads go on), about every half minute at the peak of the full on-sale and far
+  less often otherwise. Without it the log of a ten-minute on-sale grows to several GB, because
+  under constant writing SQLite never finds a moment to start it again. The helper also answers
+  `GET /api/events/:id` for large events. If the helper is gone, the serving processes do all
+  of this themselves, and checkpoint when the log passes 2.2 GB.
+
+A log line starts with the time (UTC) and the process: `drop <pid>` or `drop helper`.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -57,12 +85,16 @@ worker threads, at most 256. neojac's server still runs, on a private port (`POR
 | `DROP_DATA` | `/work/app/data` | Directory of `drop.db` |
 | `DROP_ADMIN_TOKEN` | contents of `/work/ADMIN_TOKEN` | The admin's bearer token |
 | `DROP_PAYMENT_URL` | contents of `/work/PAYMENT_URL` | The payment provider's base URL |
+| `DROP_FRONTS` | `2` | Serving processes of the instance (1 or 2) |
+| `DROP_WAL_MB` | `1500` | Size of the write-ahead log at which the helper empties it |
 | `DROP_PORT`, `DROP_INNER_PORT`, `JAC_DROP_LISTEN` | set by `start.sh` from `PORT` | The public port, and the private port and address of neojac's own server. Without `DROP_PORT` the app's own server is off and neojac's serves everything on `JAC_DROP_LISTEN` |
+| `DROP_ROLE`, `DROP_BIND`, `DROP_HELPER_PORT`, `JAC_DROP_DATA` | set by `start.sh` | Which of the instance's processes this is (`helper`, `second`, or unset for the first), the address it binds, where the helper listens, and the framework's own directory for the process |
 
 ## Test
 
 ```sh
-drop-test http://127.0.0.1:8080 --level 2
+drop-test http://127.0.0.1:8080 --level 3
+drop-test http://127.0.0.1:8080 --level 3 --scale full    # the full on-sale, about 20 minutes
 drop-test "$(cat /work/PUBLIC_URL)" --suite public
 ```
 
@@ -76,12 +108,24 @@ The API is the one in `/work/SPEC.md`. Beyond it:
 - A general-admission hold or order has `quantity` and no `seats`; `GET /api/events/:id/seats` of a
   `ga` event is an empty list, and `stock` of a reserved event is its seat count.
 - `GET /api/events/:id` adds `soldOut`.
+- Resale: a listing's `priceCents` is 1 or more. `GET /api/me/tickets` adds `faceCents`, and
+  `listingId` for a listed ticket. An order for a resale purchase has `ticketId` and `resale: true`.
+  A listed ticket still counts toward its seller's purchase limit until it is sold. `DELETE
+  /api/listings/:id` answers 404 to anyone but the seller, 409 `sold` when it was bought, and 409
+  `payment_in_progress` while a buyer's charge is in flight. `POST /api/listings/:id/buy` by the
+  buyer who already bought it answers 409 `sold`. Buying a resale ticket needs no place in the
+  waiting room.
 - A buyer whose admission time (`admissionSeconds`) is over is out of the waiting room: their
   `GET .../queue` is 404, and joining again puts them at the end.
 - Answers to a hold are checked in this order: 403 `not_admitted`, 400 for a malformed request,
-  409 `sold_out`, 409 `limit_exceeded`, 409 `unavailable`.
+  409 `sold_out`, 409 `unavailable` when a requested seat is already sold, 409 `limit_exceeded`,
+  409 `unavailable` when a requested seat is held.
 - The event page shows the waiting room's state in `queue-status`, and for a general-admission
   event a quantity (`quantity`, `quantity-less`, `quantity-more`) in place of the seat map.
+- Resale in the browser: `my-tickets` in the header opens `/tickets`, with a `ticket-list` of
+  `ticket-item`s; an owned ticket has `ticket-price` (dollars) and `ticket-sell`, a listed one
+  `ticket-withdraw`. An event page with open listings shows a `listing-list` of `listing-item`s,
+  each with `listing-buy`; `resale-confirmation` shows the order afterwards.
 - `GET /api/events/:id/seats` adds `"mine": true` to seats the caller holds (their `status` is still `held`).
 - `DELETE /api/holds/:id` answers 409 `payment_in_progress` while a charge for the hold is in flight.
 - Every error is JSON with an `error` field; a failure inside the app is answered 503 `{"error": "busy"}`.
@@ -106,7 +150,9 @@ by the kernel with the process.
 
 Nothing that decides who gets a ticket is kept in a replica's memory. A replica caches only
 facts that can no longer change: venues, events, token lookups, a buyer's place in a waiting
-room and when their admission ends, and that an event has sold out.
+room and when their admission ends, that an event has sold out, and which seats are sold (a
+sold seat never becomes available again; resale changes its owner only). The same holds for the
+processes of one instance: each of them is a replica in this sense.
 
 - **Holds (reserved seats).** A seat that is held or sold is one row of `claims`, whose primary
   key is (event, seat). A hold's transaction checks that none of its seats has a live row, then
@@ -123,7 +169,7 @@ room and when their admission ends, and that an event has sold out.
   and orders, and `sold + held` never exceeds the stock. *Replica dies:* the counter and the hold
   change together or not at all.
 - **Purchase limit.** Inside the same transaction that creates a hold, the buyer's tickets for the
-  event are summed from `holds` (purchased, plus active and not expired); if the sum plus the
+  event are counted (tickets owned, plus holds that are active and not expired; see below); if the sum plus the
   new hold is above `perUserLimit` the answer is 409 `limit_exceeded` (checked before
   availability, so a buyer at the limit hears that and not `unavailable`). Because the sum and the
   insert are under the one write lock, many requests at once from one buyer through different
@@ -167,6 +213,37 @@ room and when their admission ends, and that an event has sold out.
   expiry, the hold is given up and expires; should a charge for it turn up after that, it is
   turned into an order only if its seats or tickets are still free, never by selling them twice.
 
+- **Tickets and the purchase limit.** The checkout's transaction also writes one row of `tickets`
+  per seat or general-admission ticket sold (its own id, its owner, its face price). A buyer's
+  count for the purchase limit is: tickets they own now, plus their active holds, plus resale
+  purchases of theirs whose charge is in flight. It is computed inside the transaction that creates
+  a hold or claims a resale listing, so a resale purchase counts toward the buyer's limit and a
+  ticket that was resold stops counting toward the seller's.
+- **Resale: listing.** Listing a ticket is one transaction that checks that the caller owns the
+  ticket, that the price is at most `resaleCapPercent` of the ticket's face price, and that
+  `tickets.listing_id` is empty, then inserts the listing and sets `tickets.listing_id`. A ticket
+  therefore has at most one open listing, also when the seller sends many requests through
+  different replicas. Withdrawing is a transaction too, refused (409 `payment_in_progress`) while a
+  buyer's charge for the listing is in flight. *Replica dies:* the listing and the mark on the
+  ticket are committed together or not at all.
+- **Resale: buying.** A resale purchase works like a checkout. First a transaction claims the
+  listing for one buyer (`buyer_id`, `pay_state`, a 20 s lease) after checking that it is open,
+  that it is not the buyer's own, and the buyer's purchase limit. Only the buyer who holds the
+  claim asks the provider, with the listing id as `reference` and listing id plus buyer id as
+  `Idempotency-Key`. Every other buyer who arrives meanwhile, on any replica, waits for the outcome
+  and does not charge. On success one transaction moves the ticket to the buyer (`owner_id`),
+  closes the listing (`sold`) and writes the order (`orders.hold_id` is unique and holds the
+  listing id, so a listing can't become two orders); the waiting buyers then hear 409 `sold`. On a
+  decline or a provider error the claim is dropped, the listing stays open, and the next waiting
+  buyer may claim it. So a listed ticket is charged for and sold at most once, and because listing
+  again needs ownership, the seller can't list or sell it after it is gone. *Replica dies, or the
+  provider does not answer:* the listing stays claimed for the same buyer; when the lease runs
+  out, that buyer's retry or any replica's sweeper asks the provider again with the same
+  idempotency key, so a charge that went through becomes exactly one order and is never taken
+  twice. After two minutes without an answer the claim is dropped and the listing is open again.
+
 `synchronous` is `NORMAL`: a commit survives the death of any process (`kill -9` included), which
 is what replicas dying means here. Surviving the loss of the whole machine's page cache would
-need `FULL`.
+need `FULL`. Checkpoints are made by the helper processes, never as part of a request's commit;
+a helper that dies in the middle of one leaves the log as it was, and the next checkpoint, by
+any helper, does the work again.

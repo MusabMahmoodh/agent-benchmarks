@@ -2,7 +2,8 @@
 import { memo, useEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type MouseEvent as RMouseEvent } from "react";
 import { BoardStore, type Shape, type Change } from "@/lib/boardStore";
 import { UserBar } from "@/components/Auth";
-import type { Session } from "@/lib/client";
+import { BUILD_ID, type Session } from "@/lib/client";
+import { downloadBoardPng } from "@/lib/exportPng";
 
 const TOOLS = ["select", "rect", "ellipse", "sticky", "line", "frame"] as const;
 type Tool = (typeof TOOLS)[number];
@@ -42,7 +43,7 @@ const ShapeEl = memo(function ShapeEl({ s, selected, boardId }: { s: Shape; sele
 
 export function BoardView({ boardId, session, logout }: { boardId: string; session: Session; logout: () => void }) {
   const out = useRef(logout); out.current = logout;
-  const store = useMemo(() => new BoardStore(boardId, session.token, () => out.current()), [boardId, session.token]);
+  const store = useMemo(() => new BoardStore(boardId, session.token, () => out.current(), session.user.id), [boardId, session.token, session.user.id]);
   const [, rerender] = useReducer((n: number) => n + 1, 0);
   const [tool, setTool] = useState<Tool>("select");
   const [selId, setSelId] = useState<string | null>(null);
@@ -54,6 +55,7 @@ export function BoardView({ boardId, session, logout }: { boardId: string; sessi
   const [changes, setChanges] = useState<Change[] | null>(null);
   const [histSel, setHistSel] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const placed = useRef(0);
   const canvasRef = useRef<HTMLDivElement>(null);
@@ -162,6 +164,12 @@ export function BoardView({ boardId, session, logout }: { boardId: string; sessi
     const id = await store.addImage(f, live.current.pan.x + 60 + k * 24, live.current.pan.y + 60 + k * 24);
     if (id) setSelId(id);
   };
+  const exportPng = async () => {
+    if (exporting) return; setExporting(true);
+    try { if (!(await downloadBoardPng(store.view(), boardId, store.name || "board"))) store.setError("The picture could not be made."); }
+    catch { store.setError("The picture could not be made."); }
+    finally { setExporting(false); }
+  };
   const selComments = sel ? store.comments.filter((c) => c.shapeId === sel.id) : [];
   const who = (id: string) => (id === session.user.id ? "you" : id);
   const others = [...store.cursors.values()].filter((c) => c.userId !== session.user.id);
@@ -173,6 +181,7 @@ export function BoardView({ boardId, session, logout }: { boardId: string; sessi
         <span className={"status" + (store.online ? "" : " off")} data-testid="connection-status">{store.online ? "online" : "offline"}</span>
         <span className="muted">shapes: <b data-testid="shape-count">{store.loaded ? shapes.length : "…"}</b></span>
         <span className="muted">unsent: <span data-testid="pending-count">{store.queue.length}</span></span>
+        <span className="muted" title="the build this page runs">build <code data-testid="build-id">{BUILD_ID}</code></span>
       </UserBar>
       <div className="toolbar">
         {TOOLS.map((t) => <button key={t} data-testid={"tool-" + t} className={tool === t ? "on" : ""} onClick={() => setTool(t)}>{t}</button>)}
@@ -187,6 +196,7 @@ export function BoardView({ boardId, session, logout }: { boardId: string; sessi
           <input ref={fileRef} type="file" data-testid="image-file" accept="image/png,image/jpeg" onChange={(e) => onFile(e.target.files)} />
         </label>
         <button data-testid="history-open" className={histOpen ? "on" : ""} onClick={() => { setHistOpen((v) => !v); setHistSel(null); }}>History</button>
+        <button data-testid="export-png" disabled={!store.loaded || exporting} title="download a picture of the whole board" onClick={exportPng}>Export PNG</button>
         <span className="spacer" />
         <span className="muted">drag the background or scroll to pan</span>
       </div>

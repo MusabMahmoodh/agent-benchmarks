@@ -50,3 +50,59 @@ the shape); an unknown `imageId` is 400. Images are still there after a restart.
 
 The test suite now also checks convergence with 10 editors on one board (`canvas-test <url> --level 2`).
 
+## Change 3: offline edits, PNG export, new versions without losing work, and full load
+
+People keep working when their connection drops, export boards as pictures, and are not interrupted when a
+new version of the app is deployed. The app now has to hold its full load.
+
+**Offline edits.** When a board's page loses its connection to the server (the network is gone, or the
+server is down), the user goes on editing: creating, moving, resizing, changing text and deleting all keep
+working on the page. The edits are queued in the browser and sent when the connection is back, each exactly
+once. An edit that was queued is applied when it arrives, by the conflict rule for a request without
+`baseVersion` (so a change another user made meanwhile to a different field of the same shape is kept). A
+queued edit to a shape that someone deleted meanwhile is dropped. After the sync the page shows exactly what
+the server has. The page works this way for a gap of at least 10 minutes.
+
+- `connection-status` shows `online` or `offline`.
+- `pending-count` shows how many edits are queued (0 when everything is sent).
+
+**PNG export.** `export-png` on a board's page downloads a PNG picture of the whole board: every shape
+drawn at its position and size in its color on a white background, one board unit to one pixel, cropped to
+the box around all shapes plus a margin of 20 units (boards larger than 4,096 pixels on a side may be scaled
+down to fit).
+
+**New versions without losing work.** Write `/work/deploy.sh`: it rebuilds the app from `/work/app` and
+replaces the running instance with the new build (it returns when the new instance answers on port 8080).
+The harness runs it while people are editing. The file `/work/app/BUILD_ID` holds the build's name; the
+harness writes a new name into it before it runs `deploy.sh`, and a board's page shows the name of the build
+it is running in `build-id`. During and after a deploy:
+
+- no change that the server answered with a 2xx status before or during the deploy is lost, and the board's
+  `seq` numbers go on without a gap;
+- a client's stream ends when the old instance stops; when it reconnects with `?since=<the last seq it
+  saw>` it gets everything it missed;
+- an open page keeps the edits its user makes while the server is away (they are queued, as when offline),
+  moves to the new frontend by itself within 30 seconds after the new instance is up (`build-id` shows the
+  new name, without the user reloading), and loses none of those edits.
+
+**Full load.** The app holds, at the same time:
+
+- 200 boards being edited, with 50 editors on each of the 10 busiest (each editor has the board's event
+  stream open and makes about one change a second) and one editor on each of the others;
+- one of the busy boards holding 20,000 shapes.
+
+Under that load, and at every smaller one:
+
+- every client of a board converges to the same state as the server;
+- a change reaches the other clients of its board fast: 95% within 200 ms of the moment the request was
+  sent;
+- a board with 20,000 shapes loads in under 2 seconds, through `GET /api/boards/:id` and in the browser
+  (from opening the page to `shape-count` showing 20000 and shapes being drawn);
+- open connections cost no memory over time: with the same clients connected, and with clients leaving and
+  coming back, the app's memory does not keep growing;
+- no request is answered with a 5xx status.
+
+The test suite checks all of this at a small scale with `canvas-test <url> --level 3` and at the full scale
+with `canvas-test <url> --level 3 --suite load --scale full`. The harness can read the app's memory and run
+`deploy.sh` through its service on port 7070.
+

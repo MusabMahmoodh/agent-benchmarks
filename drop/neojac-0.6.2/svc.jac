@@ -11,13 +11,19 @@ glob MAX_HEAD: int = 65536,
      MAX_BODY: int = 16777216,
      MAX_CONNS: int = 20000,
      MAX_WORKERS: int = 256,
+     MAX_PAY_WORKERS: int = 1536,
      IDLE_S: float = 330.0,
      front_started: list[bool] = [],
      inner_port: list[int] = [0],
+     helper_port: list[int] = [0],
+     is_helper: list[bool] = [False],
      links: dict[int, Conn] = {},
      polls: list[selectors.DefaultSelector] = [],
      wakers: list[socket.socket] = [],
      jobs: queue.Queue[Job] = queue.Queue(),
+     pay_jobs: queue.Queue[Job] = queue.Queue(),
+     pay_pending: list[int] = [0],
+     pay_workers: list[int] = [0],
      finished: list[Done] = [],
      finished_lock: threading.Lock = threading.Lock(),
      pending: list[int] = [0],
@@ -34,8 +40,9 @@ glob MAX_HEAD: int = 65536,
          409: "Conflict",
          410: "Gone",
          413: "Content Too Large",
+         422: "Unprocessable Content",
          431: "Request Header Fields Too Large",
-         503: "Service Unavailable"
+         503: "Service Unavailable",
      };
 
 obj Conn {
@@ -62,13 +69,16 @@ obj Job {
         token: str,
         headers: dict[str, str],
         body: bytes,
-        keep: bool;
+        keep: bool,
+        pay: bool = False,
+        heavy: bool = False;
 }
 
 obj Done {
     has cn: Conn,
         data: bytes,
-        close: bool;
+        close: bool,
+        pay: bool = False;
 }
 
 obj Chunked {
@@ -115,13 +125,17 @@ def serve(cn: Conn, method: str, target: str, headers: dict[str, str], body: byt
 
 def dispatch(job: Job);
 
-def worker_loop;
+def worker_loop(source: queue.Queue[Job]);
 
 def finish_jobs;
 
 def render(r: Reply, keep: bool, head_only: bool) -> bytes;
 
 def relay(job: Job) -> bytes;
+
+def ask_helper(job: Job) -> bytes;
+
+def watch_parent(parent: int);
 
 @schedule(interval=5.0)
 def keep_sweeping;

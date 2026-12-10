@@ -9,6 +9,7 @@ type Ev = { id: number; name: string; startsAt: string; priceCents: number; hold
 type Seat = { id: string; status: "available" | "held" | "sold"; mine?: boolean };
 type Hold = { holdId: string; seats?: string[]; quantity?: number; amountCents: number; expiresAt: string };
 type Order = { orderId: string; seats?: string[]; quantity?: number; amountCents: number };
+type Listing = { listingId: string; ticketId: string; seat: string | null; priceCents: number; sellerId?: number };
 type Place = { state: "waiting" | "admitted" | "sold_out"; position: number; retryAfterMs?: number; ahead?: number; admissionOver?: boolean };
 const what = (x: { seats?: string[]; quantity?: number }) => (x.seats && x.seats.length ? x.seats.join(", ") : `${x.quantity || 0} ticket${x.quantity === 1 ? "" : "s"}`);
 const MAX = 8;
@@ -43,12 +44,15 @@ export default function EventPage() {
   const [now, setNow] = useState(() => Date.now());
   const [section, setSection] = useState("");
   const [qty, setQty] = useState(1);
+  const [listings, setListings] = useState<Listing[]>([]);
+  const [resold, setResold] = useState<{ orderId: string; ticketId: string; priceCents: number } | null>(null);
   const [place, setPlace] = useState<Place | null | undefined>(undefined); // undefined: not asked yet, null: not in the waiting room
   const skew = useRef(0); // server clock minus browser clock, so the countdown matches the server's expiry
 
   const load = useCallback(async () => {
-    const [e, s] = await Promise.all([call<Ev>("GET", `/api/events/${id}`), call<{ seats: Seat[] }>("GET", `/api/events/${id}/seats`)]);
+    const [e, s, l] = await Promise.all([call<Ev>("GET", `/api/events/${id}`), call<{ seats: Seat[] }>("GET", `/api/events/${id}/seats`), call<{ listings: Listing[] }>("GET", `/api/events/${id}/listings`)]);
     if (e.status === 404) { setMissing(true); return; }
+    if (l.status === 200) setListings(l.json.listings);
     if (e.status === 200) setEv(e.json);
     if (s.status === 200) {
       setSeats(s.json.seats);
@@ -135,6 +139,15 @@ export default function EventPage() {
     const r = await call<Order>("POST", `/api/holds/${hold.holdId}/checkout`);
     if (r.status === 201) { setOrder(r.json); setHold(null); }
     else { setError(explain(r.json.error)); if (r.status === 410 || r.status === 404) setHold(null); }
+    await load();
+    setBusy(false);
+  }
+
+  async function buyListing(l: Listing) {
+    if (busy) return;
+    setBusy(true); setError(""); setResold(null);
+    const r = await call<{ orderId: string; ticketId: string; priceCents: number }>("POST", `/api/listings/${l.listingId}/buy`);
+    if (r.status === 201) setResold(r.json); else setError(explain(r.json.error));
     await load();
     setBusy(false);
   }
@@ -253,6 +266,31 @@ export default function EventPage() {
               </div>
             </div>
           )}
+
+          {resold ? (
+            <div className="card confirm" data-testid="resale-confirmation">
+              <h2>The ticket is yours</h2>
+              Order <code>{resold.orderId}</code> · paid {money(resold.priceCents)}
+            </div>
+          ) : null}
+
+          {listings.length ? (
+            <div className="card" data-testid="listing-list">
+              <h2>Resale</h2>
+              <p className="muted">Tickets offered by other buyers.</p>
+              <table>
+                <tbody>
+                  {listings.map((l) => (
+                    <tr key={l.listingId} data-testid="listing" data-listing-id={l.listingId}>
+                      <td>{l.seat || "General admission"}</td><td>{money(l.priceCents)}</td>
+                      <td>{me && l.sellerId === me.id ? <span className="muted">your listing</span>
+                        : <button className="secondary" data-testid="listing-buy" disabled={busy} onClick={() => buyListing(l)}>Buy</button>}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
 
           {ga ? null : <div className="card">
             <div className="legend">

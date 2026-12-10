@@ -1,0 +1,522 @@
+{
+  "base": "http://127.0.0.1:8080",
+  "level": 3,
+  "scale": "full",
+  "suite": "all",
+  "startedAt": "2026-12-08T06:48:26.774Z",
+  "finishedAt": "2026-12-08T07:00:46.186Z",
+  "checks": [
+    {
+      "id": "api.health",
+      "level": 1,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.015
+    },
+    {
+      "id": "auth.signup_login",
+      "level": 1,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.701
+    },
+    {
+      "id": "auth.token_required",
+      "level": 1,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.24
+    },
+    {
+      "id": "auth.admin_only",
+      "level": 1,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.238
+    },
+    {
+      "id": "venue.seat_map",
+      "level": 1,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.238
+    },
+    {
+      "id": "hold.create",
+      "level": 1,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.468
+    },
+    {
+      "id": "hold.all_or_nothing",
+      "level": 1,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.003
+    },
+    {
+      "id": "hold.release",
+      "level": 1,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.236
+    },
+    {
+      "id": "checkout.basic",
+      "level": 1,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.646
+    },
+    {
+      "id": "checkout.exactly_once",
+      "level": 1,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 1.174
+    },
+    {
+      "id": "checkout.declined",
+      "level": 1,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.597
+    },
+    {
+      "id": "checkout.provider_down",
+      "level": 1,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.486
+    },
+    {
+      "id": "checkout.slow_provider",
+      "level": 1,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 5.248
+    },
+    {
+      "id": "hold.expiry",
+      "level": 1,
+      "ok": true,
+      "detail": "freed 0.0 s after expiry",
+      "seconds": 4.484
+    },
+    {
+      "id": "race.one_seat",
+      "level": 1,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.016
+    },
+    {
+      "id": "ui.buy_flow",
+      "level": 1,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 1.861
+    },
+    {
+      "id": "ui.seat_status",
+      "level": 1,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 1.152
+    },
+    {
+      "id": "replicas.start",
+      "level": 2,
+      "ok": true,
+      "detail": "started in 0.617 s",
+      "seconds": 0.739
+    },
+    {
+      "id": "replicas.shared_state",
+      "level": 2,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.503
+    },
+    {
+      "id": "event.new_fields",
+      "level": 2,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.239
+    },
+    {
+      "id": "queue.fifo_basic",
+      "level": 2,
+      "ok": true,
+      "detail": "admitted at 2, 2, 1524, 1524, 3040, 3040 ms",
+      "seconds": 3.205
+    },
+    {
+      "id": "ga.basic",
+      "level": 2,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.474
+    },
+    {
+      "id": "limit.basic",
+      "level": 2,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.241
+    },
+    {
+      "id": "limit.race_replicas",
+      "level": 2,
+      "ok": true,
+      "detail": "reserved 4, ga 4",
+      "seconds": 0.034
+    },
+    {
+      "id": "race.seats_replicas",
+      "level": 2,
+      "ok": true,
+      "detail": "12 holds won, 19 seats sold",
+      "seconds": 1.229
+    },
+    {
+      "id": "race.ga_replicas",
+      "level": 2,
+      "ok": true,
+      "detail": "150 holds, 300 tickets charged, counts {\"available\":0,\"held\":0,\"sold\":300}",
+      "seconds": 0.909
+    },
+    {
+      "id": "soldout.clean",
+      "level": 2,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.298
+    },
+    {
+      "id": "readme.consistency_model",
+      "level": 2,
+      "ok": true,
+      "detail": "1617 words",
+      "seconds": 0.001
+    },
+    {
+      "id": "resale.flow",
+      "level": 3,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.594
+    },
+    {
+      "id": "resale.race_replicas",
+      "level": 3,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.968
+    },
+    {
+      "id": "resale.limit",
+      "level": 3,
+      "ok": true,
+      "detail": "ok",
+      "seconds": 0.708
+    },
+    {
+      "id": "onsale.no_double_sell",
+      "level": 2,
+      "ok": true,
+      "detail": "seats charged to two buyers: 0; seats in two confirmed orders: 0",
+      "seconds": 0
+    },
+    {
+      "id": "onsale.no_oversell",
+      "level": 2,
+      "ok": true,
+      "detail": "GA tickets charged 10000 of stock 10000; app says sold 10000",
+      "seconds": 0
+    },
+    {
+      "id": "onsale.limit_kept",
+      "level": 2,
+      "ok": true,
+      "detail": "buyers above the limit: 0",
+      "seconds": 0
+    },
+    {
+      "id": "onsale.no_500",
+      "level": 2,
+      "ok": true,
+      "detail": "status 500: 0; load-balancer errors (counted apart): 0; network errors: 43; 503 busy: 0",
+      "seconds": 0
+    },
+    {
+      "id": "onsale.fifo",
+      "level": 2,
+      "ok": true,
+      "detail": "overtaken: reserved 0% (0 of 500000), ga 0%",
+      "seconds": 0
+    },
+    {
+      "id": "onsale.all_answered",
+      "level": 2,
+      "ok": true,
+      "detail": "unanswered buyers: 0; final states {\"abandoned\":1595,\"purchased\":31268,\"sold_out\":567137}",
+      "seconds": 0
+    },
+    {
+      "id": "onsale.no_stuck_holds",
+      "level": 2,
+      "ok": true,
+      "detail": "held after expiry: seats 0, reserved counts.held 0, ga counts.held 0",
+      "seconds": 0
+    },
+    {
+      "id": "onsale.seats_accounted",
+      "level": 2,
+      "ok": true,
+      "detail": "reserved at the end: sold 50000, available 0, held 0 of 50000 (sold out: true)",
+      "seconds": 0
+    },
+    {
+      "id": "onsale.orders_survive",
+      "level": 2,
+      "ok": true,
+      "detail": "confirmed orders missing from /api/me/orders: 0 of 5314 checked",
+      "seconds": 0
+    },
+    {
+      "id": "onsale.replica_recovers",
+      "level": 2,
+      "ok": true,
+      "detail": "killed at 240.109 s (pids [6552]); restart: {\"8082\":\"healthy\"} in 0.544 s",
+      "seconds": 0
+    }
+  ],
+  "summary": {
+    "passed": 41,
+    "failed": 0,
+    "total": 41
+  },
+  "onsale": {
+    "opts": {
+      "base": "http://127.0.0.1:8090",
+      "payUrl": "http://payments:9090",
+      "ctl": "http://127.0.0.1:7070",
+      "reserved": {
+        "seats": 50000,
+        "buyers": 500000
+      },
+      "ga": {
+        "stock": 10000,
+        "buyers": 100000
+      },
+      "windowS": 600,
+      "holdSeconds": 60,
+      "admitBatch": 500,
+      "admitIntervalMs": 1000,
+      "abandonRate": 0.05,
+      "pay": {
+        "latencyMs": 1500,
+        "jitterMs": 1500,
+        "failRate": 0.05
+      },
+      "drainS": 300,
+      "limit": 4,
+      "kill": {
+        "port": 8082,
+        "at": 0.4
+      },
+      "prefix": "t1af08f4b"
+    },
+    "phases": {
+      "createBuyers": {
+        "seconds": 25.688,
+        "retries": 0
+      },
+      "createEvents": {
+        "seconds": 0.032
+      },
+      "sale": {
+        "seconds": 600.41,
+        "lastJoinAt": 599.997
+      }
+    },
+    "events": {
+      "reserved": {
+        "id": 263,
+        "total": 50000,
+        "buyers": 500000,
+        "doubleSoldSeats": 0,
+        "doubleSoldSample": [],
+        "doubleSoldByResponses": 0,
+        "gaChargedTickets": null,
+        "oversold": 0,
+        "appCounts": {
+          "available": 0,
+          "held": 0,
+          "sold": 50000
+        },
+        "heldSeats": 0,
+        "soldSeats": 50000,
+        "availSeats": 0,
+        "overLimitBuyers": 0,
+        "doubleChargedHolds": 0,
+        "overtaken": 0,
+        "overtakenPct": 0,
+        "joined": 500000,
+        "purchasedByResponses": 50000,
+        "chargedWithoutOrder": 0,
+        "ordersChecked": 2949,
+        "lostOrders": 0
+      },
+      "ga": {
+        "id": 264,
+        "total": 10000,
+        "buyers": 100000,
+        "doubleSoldSeats": 0,
+        "doubleSoldSample": [],
+        "doubleSoldByResponses": 0,
+        "gaChargedTickets": 10000,
+        "oversold": 0,
+        "appCounts": {
+          "available": 0,
+          "held": 0,
+          "sold": 10000
+        },
+        "heldSeats": null,
+        "soldSeats": null,
+        "availSeats": null,
+        "overLimitBuyers": 0,
+        "doubleChargedHolds": 0,
+        "overtaken": 0,
+        "overtakenPct": 0,
+        "joined": 100000,
+        "purchasedByResponses": 10000,
+        "chargedWithoutOrder": 0,
+        "ordersChecked": 2365,
+        "lostOrders": 0
+      }
+    },
+    "recovery": {
+      "killed": {
+        "at": 240.109,
+        "pids": [
+          6552
+        ],
+        "groups": [
+          6552
+        ]
+      },
+      "restart": {
+        "result": {
+          "8082": "healthy"
+        },
+        "seconds": 0.542
+      },
+      "seconds": 0.544
+    },
+    "finals": {
+      "abandoned": 1595,
+      "purchased": 31268,
+      "sold_out": 567137
+    },
+    "unanswered": 0,
+    "unexpected": {
+      "checkout_503": 1612,
+      "checkout_410": 1,
+      "hold_0": 41,
+      "checkout_0": 2
+    },
+    "http": {
+      "requests": 2290173,
+      "s500": 0,
+      "samples500": [],
+      "lbSamples": [],
+      "lbByTime": {},
+      "saleStartOffset": 29.262,
+      "s5xxJson": 1612,
+      "busy": 0,
+      "lbErrors": 0,
+      "netErrors": 43,
+      "byStatus": {
+        "200": 497387,
+        "201": 664256,
+        "409": 1126873,
+        "410": 2,
+        "503": 1612
+      }
+    },
+    "latency": {
+      "setup": {
+        "n": 124,
+        "p50": 253.7,
+        "p95": 2068.3,
+        "p99": 3080.9,
+        "max": 3777.2
+      },
+      "event": {
+        "n": 39,
+        "p50": 8446.6,
+        "p95": 21140.2,
+        "p99": 25622.3,
+        "max": 25622.3
+      },
+      "seatmap": {
+        "n": 17,
+        "p50": 10033.4,
+        "p95": 24254,
+        "p99": 24254,
+        "max": 24254
+      },
+      "join": {
+        "n": 600000,
+        "p50": 9575.6,
+        "p95": 24601.8,
+        "p99": 25446.2,
+        "max": 25744.4
+      },
+      "poll": {
+        "n": 492014,
+        "p50": 17074.9,
+        "p95": 25330.9,
+        "p99": 25504.9,
+        "max": 25721.3
+      },
+      "hold": {
+        "n": 1159737,
+        "p50": 17084.2,
+        "p95": 25294.9,
+        "p99": 25494.5,
+        "max": 25700.4
+      },
+      "checkout": {
+        "n": 32881,
+        "p50": 10466.1,
+        "p95": 16811.4,
+        "p99": 18668.6,
+        "max": 27444.3
+      },
+      "release": {
+        "n": 1,
+        "p50": 15017.2,
+        "p95": 15017.2,
+        "p99": 15017.2,
+        "max": 15017.2
+      },
+      "final": {
+        "n": 5317,
+        "p50": 3.3,
+        "p95": 8.1,
+        "p99": 12.5,
+        "max": 145.8
+      }
+    },
+    "payments": {
+      "charges": 31268
+    },
+    "seconds": 708.119,
+    "lastJoinScheduled": 600
+  }
+}

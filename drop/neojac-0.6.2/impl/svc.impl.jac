@@ -93,6 +93,21 @@ impl route(method: str, path: str, token: str, raw: bytes) -> Reply {
     if n == 2 and parts[0] == "me" and parts[1] == "orders" and method == "GET" {
         return my_orders(user);
     }
+    if n == 2 and parts[0] == "me" and parts[1] == "tickets" and method == "GET" {
+        return my_tickets(user);
+    }
+    if n == 3 and parts[0] == "tickets" and parts[2] == "listings" and method == "POST" {
+        return create_listing(user, parts[1], parse_body(raw));
+    }
+    if n == 2 and parts[0] == "listings" and method == "DELETE" {
+        return withdraw_listing(user, parts[1]);
+    }
+    if n == 3 and parts[0] == "events" and parts[2] == "listings" and method == "GET" {
+        return event_listings(parts[1]);
+    }
+    if n == 3 and parts[0] == "listings" and parts[2] == "buy" and method == "POST" {
+        return buy_listing(user, parts[1]);
+    }
     return err(404, "not_found");
 }
 
@@ -123,18 +138,40 @@ impl ensure_front {
         return;
     }
     inner_port[0] = int(inner_text);
-    try {
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM);
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1);
-        srv.bind(("0.0.0.0", int(port_text)));
-        srv.listen(4096);
-        srv.setblocking(False);
-    } except Exception as ex {
-        log("can't listen on port " + port_text + ": " + str(ex));
-        os._exit(1);
+    helper_text = os.environ.get("DROP_HELPER_PORT", "");
+    role = os.environ.get("DROP_ROLE", "");
+    if role == "helper" {
+        is_helper[0] = True;
+        checkpoint_early();
+    } elif helper_text.isdigit() {
+        helper_port[0] = int(helper_text);
+    }
+    if role != "" {
+        threading.Thread(target=watch_parent, args=(os.getppid(),), daemon=True).start();
+    }
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM);
+    tries = 0;
+    while True {
+        try {
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1);
+            if not is_helper[0] {
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1);
+            }
+            srv.bind((os.environ.get("DROP_BIND", "0.0.0.0"), int(port_text)));
+            srv.listen(4096);
+            srv.setblocking(False);
+            break;
+        } except Exception as ex {
+            tries += 1;
+            if role == "" or tries > 20 {
+                log("can't listen on port " + port_text + ": " + str(ex));
+                os._exit(1);
+            }
+            time.sleep(0.5);
+        }
     }
     threading.Thread(target=front_loop, args=(srv,), daemon=True).start();
-    log("serving on http://0.0.0.0:" + port_text + "/");
+    log("serving on port " + port_text);
 }
 
 impl front_loop(srv: socket.socket) {
@@ -156,7 +193,7 @@ impl front_loop(srv: socket.socket) {
                 } elif key.fileobj is wake_r {
                     try {
                         wake_r.recv(4096);
-                    } except Exception { }
+                    } except Exception {}
                     finish_jobs();
                 } else {
                     cn: Conn = key.data;
@@ -214,7 +251,7 @@ impl drop(cn: Conn) {
         cn.listed = False;
         try {
             polls[0].unregister(cn.sock);
-        } except Exception { }
+        } except Exception {}
     }
     cn.dead = True;
     if not cn.busy {
@@ -223,7 +260,7 @@ impl drop(cn: Conn) {
         }
         try {
             cn.sock.close();
-        } except Exception { }
+        } except Exception {}
     }
 }
 
@@ -513,6 +550,13 @@ impl serve(cn: Conn, method: str, target: str, headers: dict[str, str], body: by
         token = auth[7:].strip();
     }
     rest = path[5:];
+    if helper_port[0] != 0 and method == "GET" and rest.startswith("events/") {
+        bits = rest.split("/");
+        if (len(bits) == 2 or (len(bits) == 3 and bits[2] == "seats")) and big_seat_map(bits[1]) {
+            dispatch(Job(cn, False, method, rest, token, headers, body, keep, False, True));
+            return;
+        }
+    }
     if not quick(method, rest) {
         dispatch(Job(cn, False, method, rest, token, headers, body, keep));
         return;
@@ -534,28 +578,43 @@ impl serve(cn: Conn, method: str, target: str, headers: dict[str, str], body: by
 
 impl dispatch(job: Job) {
     job.cn.busy = True;
+    if not job.relay
+        and job.method == "POST"
+        and (job.target.endswith("/checkout") or job.target.endswith("/buy"))
+    {
+        job.pay = True;
+        pay_pending[0] += 1;
+        if pay_pending[0] > pay_workers[0] and pay_workers[0] < MAX_PAY_WORKERS {
+            pay_workers[0] += 1;
+            threading.Thread(target=worker_loop, args=(pay_jobs,), daemon=True).start();
+        }
+        pay_jobs.put(job);
+        return;
+    }
     pending[0] += 1;
     if pending[0] > workers[0] and workers[0] < MAX_WORKERS {
         workers[0] += 1;
-        threading.Thread(target=worker_loop, daemon=True).start();
+        threading.Thread(target=worker_loop, args=(jobs,), daemon=True).start();
     }
     jobs.put(job);
 }
 
-impl worker_loop {
+impl worker_loop(source: queue.Queue[Job]) {
     while True {
-        job = jobs.get();
+        job = source.get();
         data = b"";
         close = not job.keep;
         try {
             if job.relay {
                 data = relay(job);
                 close = True;
+            } elif job.heavy {
+                data = ask_helper(job);
             } else {
                 data = render(
                     answer(job.method, job.target, job.token, job.body),
                     job.keep,
-                    job.method == "HEAD"
+                    job.method == "HEAD",
                 );
             }
         } except Exception as ex {
@@ -564,11 +623,11 @@ impl worker_loop {
             close = True;
         }
         with finished_lock {
-            finished.append(Done(job.cn, data, close));
+            finished.append(Done(job.cn, data, close, job.pay));
         }
         try {
             wakers[0].send(b"x");
-        } except Exception { }
+        } except Exception {}
     }
 }
 
@@ -579,7 +638,11 @@ impl finish_jobs {
         finished.clear();
     }
     for d in ready {
-        pending[0] -= 1;
+        if d.pay {
+            pay_pending[0] -= 1;
+        } else {
+            pending[0] -= 1;
+        }
         cn = d.cn;
         cn.busy = False;
         if cn.dead {
@@ -602,7 +665,7 @@ impl relay(job: Job) -> bytes {
         "transfer-encoding",
         "content-length",
         "expect",
-        "upgrade"
+        "upgrade",
     ];
     lines: list[str] = [job.method + " " + job.target + " HTTP/1.1"];
     for (k, v) in job.headers.items() {
@@ -656,4 +719,70 @@ impl api_put(asked: Request, rest: str) -> Response {
 
 impl api_patch(asked: Request, rest: str) -> Response {
     return handle("PATCH", rest, asked);
+}
+
+impl ask_helper(job: Job) -> bytes {
+    raw = b"";
+    try {
+        up = socket.create_connection(("127.0.0.1", helper_port[0]), timeout=10.0);
+        parts: list[bytes] = [];
+        try {
+            up.sendall(
+                (
+                    job.method
+                    + " /api/"
+                    + job.target
+                    + " HTTP/1.1\r\nHost: helper\r\nAuthorization: Bearer "
+                    + job.token
+                    + "\r\nConnection: close\r\n\r\n"
+                ).encode("latin-1"),
+            );
+            while True {
+                chunk = up.recv(262144);
+                if len(chunk) == 0 {
+                    break;
+                }
+                parts.append(chunk);
+            }
+        } finally {
+            up.close();
+        }
+        raw = b"".join(parts);
+    } except Exception {
+        raw = b"";
+    }
+    cut = raw.find(b"\r\n\r\n");
+    if cut > 12 and raw[:9] == b"HTTP/1.1 " and raw[9:12].isdigit() {
+        status = int(raw[9:12].decode("latin-1"));
+        if status < 500 {
+            body = raw[cut + 4:];
+            head = "HTTP/1.1 "
+                + str(status)
+                + " "
+                + reasons.get(status, "OK")
+                + "\r\nContent-Type: application/json\r\nContent-Length: "
+                + str(len(body))
+                + "\r\nCache-Control: no-store\r\n";
+            if not job.keep {
+                head += "Connection: close\r\n";
+            }
+            head += "\r\n";
+            if job.method == "HEAD" {
+                return head.encode("latin-1");
+            }
+            return head.encode("latin-1") + body;
+        }
+    }
+    return render(
+        answer(job.method, job.target, job.token, job.body), job.keep, job.method == "HEAD"
+    );
+}
+
+impl watch_parent(parent: int) {
+    while True {
+        time.sleep(1.0);
+        if os.getppid() != parent {
+            os._exit(0);
+        }
+    }
 }

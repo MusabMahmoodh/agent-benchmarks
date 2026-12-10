@@ -18,7 +18,12 @@ impl ok(status: int, data: any) -> Reply {
 }
 
 impl log(msg: str) {
-    sys.stderr.write("drop: " + msg + "\n");
+    sys.stderr.write(
+        time.strftime("%H:%M:%S ", time.gmtime())
+            + ("drop helper: " if helper_role[0] else ("drop " + str(os.getpid()) + ": "))
+            + msg
+            + "\n",
+    );
     sys.stderr.flush();
 }
 
@@ -65,12 +70,13 @@ impl init_schema(c: sqlite3.Connection) {
         "NOT NULL, status TEXT NOT NULL, pay_state INTEGER NOT NULL DEFAULT 0, pay_until INTEGER "
         "NOT NULL DEFAULT 0, order_id TEXT, created_at INTEGER NOT NULL) WITHOUT ROWID",
         "CREATE INDEX IF NOT EXISTS holds_active ON holds (expires_at) WHERE status = 'active'",
-        "CREATE INDEX IF NOT EXISTS holds_paying ON holds (pay_until) WHERE pay_state <> 0",
+        "DROP INDEX IF EXISTS holds_paying",
         "CREATE INDEX IF NOT EXISTS holds_user_event ON holds (user_id, event_id)",
         "CREATE TABLE IF NOT EXISTS claims (event_id INTEGER NOT NULL, seat TEXT NOT NULL, hold_id "
         "TEXT NOT NULL, user_id INTEGER NOT NULL, sold INTEGER NOT NULL DEFAULT 0, expires_at "
         "INTEGER NOT NULL, PRIMARY KEY (event_id, seat)) WITHOUT ROWID",
         "CREATE INDEX IF NOT EXISTS claims_hold ON claims (hold_id)",
+        "DROP INDEX IF EXISTS claims_held",
         "CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, hold_id TEXT NOT NULL UNIQUE, "
         "user_id INTEGER NOT NULL, event_id INTEGER NOT NULL, seats TEXT NOT NULL, amount_cents "
         "INTEGER NOT NULL, charge_id TEXT NOT NULL, created_at INTEGER NOT NULL) WITHOUT ROWID",
@@ -78,12 +84,26 @@ impl init_schema(c: sqlite3.Connection) {
         "CREATE TABLE IF NOT EXISTS event_state (event_id INTEGER PRIMARY KEY, sold INTEGER NOT "
         "NULL DEFAULT 0, held INTEGER NOT NULL DEFAULT 0, joined INTEGER NOT NULL DEFAULT 0, "
         "admitted INTEGER NOT NULL DEFAULT 0, last_tick INTEGER NOT NULL DEFAULT 0)",
-        "CREATE INDEX IF NOT EXISTS event_state_waiting ON event_state (event_id) WHERE admitted "
-        "< joined",
+        "CREATE INDEX IF NOT EXISTS event_state_waiting ON event_state (event_id) WHERE admitted < "
+        "joined",
         "CREATE TABLE IF NOT EXISTS queue_entries (event_id INTEGER NOT NULL, user_id INTEGER NOT "
         "NULL, position INTEGER NOT NULL, PRIMARY KEY (event_id, user_id)) WITHOUT ROWID",
         "CREATE TABLE IF NOT EXISTS admit_ticks (event_id INTEGER NOT NULL, upto INTEGER NOT NULL, "
         "at INTEGER NOT NULL, PRIMARY KEY (event_id, upto)) WITHOUT ROWID",
+        "CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, event_id INTEGER NOT NULL, seat "
+        "TEXT, owner_id INTEGER NOT NULL, face_cents INTEGER NOT NULL, order_id TEXT NOT NULL, "
+        "listing_id TEXT, created_at INTEGER NOT NULL) WITHOUT ROWID",
+        "CREATE INDEX IF NOT EXISTS tickets_owner ON tickets (owner_id, event_id)",
+        "CREATE TABLE IF NOT EXISTS listings (id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, "
+        "event_id INTEGER NOT NULL, seller_id INTEGER NOT NULL, seat TEXT, price_cents INTEGER NOT "
+        "NULL, status TEXT NOT NULL, buyer_id INTEGER NOT NULL DEFAULT 0, pay_state INTEGER NOT "
+        "NULL DEFAULT 0, pay_until INTEGER NOT NULL DEFAULT 0, pay_since INTEGER NOT NULL DEFAULT "
+        "0, order_id TEXT, created_at INTEGER NOT NULL) WITHOUT ROWID",
+        "CREATE INDEX IF NOT EXISTS listings_open ON listings (event_id, created_at) WHERE status "
+        "= 'open'",
+        "CREATE INDEX IF NOT EXISTS listings_paying ON listings (pay_until) WHERE pay_state <> 0",
+        "CREATE INDEX IF NOT EXISTS listings_buyer ON listings (buyer_id, event_id) WHERE "
+        "pay_state <> 0",
     ];
     for s in stmts {
         c.execute(s);
@@ -135,7 +155,7 @@ impl run_tx(work: Callable[[sqlite3.Connection], Reply]) -> Reply {
                         + str(int((t2 - t1) * 1000))
                         + " ms, commit "
                         + str(int((t3 - t2) * 1000))
-                        + " ms"
+                        + " ms",
                 );
             }
             return r;
@@ -343,12 +363,11 @@ impl create_buyers(body: any) -> Reply {
         );
         c.executemany(
             "INSERT OR IGNORE INTO tokens (hash, user_id) SELECT ?2, id FROM users WHERE username "
-            "= ?1 AND id > " + str(top),
+            "= ?1 AND id > "
+                + str(top),
             pairs,
         );
-        created = int(
-            c.execute("SELECT COUNT(*) FROM users WHERE id > ?", (top,)).fetchone()[0]
-        );
+        created = int(c.execute("SELECT COUNT(*) FROM users WHERE id > ?", (top,)).fetchone()[0]);
         return ok(201, {"created": created});
     }
     return run_tx(work);
@@ -529,11 +548,12 @@ impl create_event(body: any) -> Reply {
         ("admitBatchSize", 100, 1000000),
         ("admitIntervalMs", 1000, 86400000),
         ("admissionSeconds", 600, 31536000),
+        ("resaleCapPercent", 120, 1000000),
     ] {
         nv: any = body.get(key);
         if nv is None {
             nums.append(dflt);
-        } elif not is_int(nv) or nv < 1 or nv > top {
+        } elif not is_int(nv) or nv < (0 if key == "resaleCapPercent" else 1) or nv > top {
             return err(400, "invalid_" + key);
         } else {
             nums.append(int(nv));
@@ -550,8 +570,24 @@ impl create_event(body: any) -> Reply {
         cur = c.execute(
             "INSERT INTO events (venue_id, name, starts_at, price_cents, hold_seconds, created_at, "
             "mode, stock, per_user_limit, queue, admit_batch, admit_interval_ms, "
-            "admission_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (vid, ename, st, pc, hs, now_ms(), mode, stock, nums[0], queue, nums[1], nums[2], nums[3]),
+            "admission_seconds, resale_cap_percent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "?)",
+            (
+                vid,
+                ename,
+                st,
+                pc,
+                hs,
+                now_ms(),
+                mode,
+                stock,
+                nums[0],
+                queue,
+                nums[1],
+                nums[2],
+                nums[3],
+                nums[4],
+            ),
         );
         eid = int(cur.lastrowid);
         c.execute("INSERT OR IGNORE INTO event_state (event_id) VALUES (?)", (eid,));
@@ -567,8 +603,8 @@ impl get_event(eid: int) -> Event | None {
     }
     rows = query(
         "SELECT id, venue_id, name, starts_at, price_cents, hold_seconds, mode, stock, "
-        "per_user_limit, queue, admit_batch, admit_interval_ms, admission_seconds FROM events "
-        "WHERE id = ?",
+        "per_user_limit, queue, admit_batch, admit_interval_ms, admission_seconds, "
+        "resale_cap_percent FROM events WHERE id = ?",
         (eid,),
     );
     if len(rows) == 0 {
@@ -589,6 +625,7 @@ impl get_event(eid: int) -> Event | None {
         admit_batch=int(r[10]),
         admit_interval_ms=int(r[11]),
         admission_seconds=int(r[12]),
+        resale_cap=int(r[13]),
     );
     if ne.mode == "ga" {
         ne.total = ne.stock;
@@ -665,6 +702,7 @@ impl event_detail(eid_text: str) -> Reply {
             "admitBatchSize": e.admit_batch,
             "admitIntervalMs": e.admit_interval_ms,
             "admissionSeconds": e.admission_seconds,
+            "resaleCapPercent": e.resale_cap,
             "counts": {"available": max(0, e.total - sold - held), "held": held, "sold": sold},
             "soldOut": sold >= e.total,
         },
@@ -683,26 +721,26 @@ impl event_seats(user: User, eid_text: str) -> Reply {
     if v is None {
         return err(404, "event_not_found");
     }
-    now = now_ms();
-    rows = query("SELECT seat, sold, expires_at, user_id FROM claims WHERE event_id = ?", (e.id,));
-    taken: dict[str, str] = {};
-    for r in rows {
-        if int(r[1]) == 1 {
-            taken[str(r[0])] = "\",\"status\":\"sold\"}";
-        } elif int(r[2]) > now {
-            if int(r[3]) == user.id {
-                taken[str(r[0])] = "\",\"status\":\"held\",\"mine\":true}";
-            } else {
-                taken[str(r[0])] = "\",\"status\":\"held\"}";
-            }
-        }
+    if v.seats_json == "" {
+        v.seats_json = json.dumps(venue_seat_ids(v));
     }
-    free = "\",\"status\":\"available\"}";
-    parts: list[str] = [];
-    for sid in venue_seat_ids(v) {
-        parts.append("{\"id\":\"" + sid + taken.get(sid, free));
-    }
-    return Reply(200, "{\"seats\":[" + ",".join(parts) + "]}");
+    rows = slow_query(
+        "SELECT '{\"seats\":[' || COALESCE(group_concat('{\"id\":\"' || j.value || CASE WHEN "
+        "c.seat IS NULL THEN ?1 WHEN c.sold = 1 THEN ?2 WHEN c.expires_at <= ?3 THEN ?1 WHEN "
+        "c.user_id = ?4 THEN ?5 ELSE ?6 END, ','), '') || ']}' FROM json_each(?7) j LEFT JOIN "
+        "claims c ON c.event_id = ?8 AND c.seat = j.value",
+        (
+            "\",\"status\":\"available\"}",
+            "\",\"status\":\"sold\"}",
+            now_ms(),
+            user.id,
+            "\",\"status\":\"held\",\"mine\":true}",
+            "\",\"status\":\"held\"}",
+            v.seats_json,
+            e.id,
+        ),
+    );
+    return Reply(200, str(rows[0][0]));
 }
 
 impl create_hold(user: User, eid_text: str, body: any) -> Reply {
@@ -845,42 +883,68 @@ impl claim_payment(user_id: int, hold_id: str, any_user: bool, lead_before: int)
     return run_tx(work);
 }
 
-impl charge(hold_id: str, amount: int) -> tuple[str, str] {
+impl charge(reference: str, key: str, amount: int) -> tuple[str, str] {
     if len(pay_url) == 0 {
         pay_url.append(read_setting("DROP_PAYMENT_URL", "/work/PAYMENT_URL").rstrip("/"));
     }
-    payload = json.dumps({"amountCents": amount, "reference": hold_id}).encode();
-    req = urllib.request.Request(
-        pay_url[0] + "/charges",
-        data=payload,
-        headers={"Content-Type": "application/json", "Idempotency-Key": hold_id},
-        method="POST",
-    );
+    payload = json.dumps({"amountCents": amount, "reference": reference}).encode();
+    if len(pay_target) == 0 {
+        pay_target.append(urllib.parse.urlsplit(pay_url[0]));
+    }
+    target: any = pay_target[0];
+    code = 0;
+    text = "";
     try {
-        with urllib.request.urlopen(req, timeout=PAY_TIMEOUT_S) as resp {
+        port = target.port;
+        conn: any = None;
+        if target.scheme == "https" {
+            conn = http.client.HTTPSConnection(
+                target.hostname, 443 if port is None else port, timeout=PAY_TIMEOUT_S
+            );
+        } else {
+            conn = http.client.HTTPConnection(
+                target.hostname, 80 if port is None else port, timeout=PAY_TIMEOUT_S
+            );
+        }
+        try {
+            conn.request(
+                "POST",
+                target.path + "/charges",
+                body=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "Idempotency-Key": key,
+                    "Connection": "close",
+                },
+            );
+            resp = conn.getresponse();
             code = int(resp.status);
             text = resp.read().decode();
-            if code == 201 or code == 200 {
-                parsed: any = json.loads(text);
-                if isinstance(parsed, dict) and parsed.get("status") == "succeeded" {
-                    return ("ok", str(parsed.get("id")));
-                }
-                return ("unknown", "");
-            }
-            return ("down", "");
+        } finally {
+            conn.close();
         }
-    } except urllib.error.HTTPError as he {
-        if he.code == 402 {
-            return ("declined", "");
-        }
-        if he.code >= 400 and he.code < 600 {
-            return ("down", "");
-        }
-        return ("unknown", "");
     } except Exception as ex {
         log("payment call failed: " + str(ex));
         return ("unknown", "");
     }
+    if code == 201 or code == 200 {
+        try {
+            parsed: any = json.loads(text);
+            if isinstance(parsed, dict) and parsed.get("status") == "succeeded" {
+                return ("ok", str(parsed.get("id")));
+            }
+        } except Exception {
+            log("payment answer not understood");
+        }
+        return ("unknown", "");
+    }
+    if code == 402 {
+        return ("declined", "");
+    }
+    if code >= 400 and code < 600 {
+        return ("down", "");
+    }
+    return ("unknown", "");
 }
 
 impl finalize(hold_id: str, charge_id: str) -> Reply {
@@ -915,7 +979,10 @@ impl finalize(hold_id: str, charge_id: str) -> Reply {
                         "= ?",
                         (event_id, str(s)),
                     ).fetchone();
-                    if k is not None and str(k[0]) != hold_id and (int(k[1]) == 1 or int(k[2]) > now) {
+                    if k is not None
+                        and str(k[0]) != hold_id
+                        and (int(k[1]) == 1 or int(k[2]) > now)
+                    {
                         free = False;
                     }
                 }
@@ -947,6 +1014,7 @@ impl finalize(hold_id: str, charge_id: str) -> Reply {
             "WHERE id = ?",
             (order_id, hold_id),
         );
+        make_tickets(c, order_id, event_id, user_id, seats, qty, int(r[3]) // max(1, qty), now);
         return order_reply(c, order_id);
     }
     return run_tx(work);
@@ -971,7 +1039,7 @@ impl settle_failed(hold_id: str, pay_state: int, retry_at: int) -> Reply {
 }
 
 impl pay_and_settle(hold_id: str, amount: int) -> Reply {
-    (outcome, charge_id) = charge(hold_id, amount);
+    (outcome, charge_id) = charge(hold_id, hold_id, amount);
     if outcome == "ok" {
         return finalize(hold_id, charge_id);
     }
@@ -1006,23 +1074,20 @@ impl checkout(user: User, hold_id: str) -> Reply {
 
 impl my_orders(user: User) -> Reply {
     rows = query(
-        "SELECT id, event_id, seats, amount_cents, created_at, qty FROM orders WHERE user_id = ? "
-        "ORDER BY created_at, id",
+        "SELECT id, event_id, seats, amount_cents, created_at, qty, ticket_id FROM orders WHERE "
+        "user_id = ? ORDER BY created_at, id",
         (user.id,),
     );
     out: list[dict[str, any]] = [];
     for r in rows {
-        out.append(
-            order_json(
-                get_event(int(r[1])),
-                str(r[0]),
-                int(r[1]),
-                str(r[2]),
-                int(r[5]),
-                int(r[3]),
-                int(r[4])
-            )
+        oj = order_json(
+            get_event(int(r[1])), str(r[0]), int(r[1]), str(r[2]), int(r[5]), int(r[3]), int(r[4])
         );
+        if r[6] is not None {
+            oj["ticketId"] = str(r[6]);
+            oj["resale"] = True;
+        }
+        out.append(oj);
     }
     return ok(200, {"orders": out});
 }
@@ -1079,8 +1144,8 @@ impl recover_one(hold_id: str, expires_at: int) {
 
 impl recover_due {
     rows = query(
-        "SELECT id, expires_at FROM holds WHERE pay_state <> 0 AND pay_until <= ? AND status = "
-        "'active' LIMIT 16",
+        "SELECT id, expires_at FROM holds INDEXED BY holds_active WHERE pay_state <> 0 AND "
+        "pay_until <= ? AND status = 'active' LIMIT 16",
         (now_ms(),),
     );
     for r in rows {
@@ -1091,16 +1156,44 @@ impl recover_due {
         recovering[hid] = True;
         threading.Thread(target=recover_one, args=(hid, int(r[1])), daemon=True).start();
     }
+    lrows = query(
+        "SELECT id, buyer_id, pay_since FROM listings WHERE pay_state <> 0 AND pay_until <= ? "
+        "LIMIT 16",
+        (now_ms(),),
+    );
+    for r in lrows {
+        lid = str(r[0]);
+        if lid in recovering or len(recovering) >= 16 {
+            continue;
+        }
+        recovering[lid] = True;
+        threading.Thread(
+            target=recover_listing, args=(lid, int(r[1]), int(r[2])), daemon=True
+        ).start();
+    }
 }
 
 impl sweep_loop {
     while True {
+        while helper_role[0] {
+            try {
+                checkpoint_due();
+            } except Exception as ex {
+                log("checkpoint failed: " + str(ex));
+            }
+            time.sleep(0.1);
+        }
         try {
             admit_due();
         } except Exception as ex {
             log("admission failed: " + str(ex));
         }
         now = now_ms();
+        try {
+            checkpoint_due();
+        } except Exception as ex {
+            log("checkpoint failed: " + str(ex));
+        }
         if now - last_sweep[0] >= 1000 {
             last_sweep[0] = now;
             try {
@@ -1137,15 +1230,12 @@ impl open_conn(busy_ms: int) -> sqlite3.Connection {
     d = data_dir();
     os.makedirs(d, exist_ok=True);
     c = sqlite3.connect(
-        os.path.join(d, "drop.db"),
-        timeout=5.0,
-        isolation_level=None,
-        check_same_thread=False,
+        os.path.join(d, "drop.db"), timeout=5.0, isolation_level=None, check_same_thread=False
     );
     c.execute("PRAGMA busy_timeout=10000");
     c.execute("PRAGMA journal_mode=WAL");
     c.execute("PRAGMA synchronous=NORMAL");
-    c.execute("PRAGMA wal_autocheckpoint=2000");
+    c.execute("PRAGMA wal_autocheckpoint=0");
     c.execute("PRAGMA cache_size=-65536");
     c.execute("PRAGMA journal_size_limit=67108864");
     if busy_ms == 0 {
@@ -1207,10 +1297,20 @@ impl migrate(c: sqlite3.Connection) {
         c.execute("ALTER TABLE orders ADD COLUMN qty INTEGER NOT NULL DEFAULT 0");
         c.execute("UPDATE orders SET qty = " + count_seats + " WHERE qty = 0");
     }
+    if "resale_cap_percent" not in ecols {
+        c.execute("ALTER TABLE events ADD COLUMN resale_cap_percent INTEGER NOT NULL DEFAULT 120");
+    }
+    if "ticket_id" not in ocols {
+        c.execute("ALTER TABLE orders ADD COLUMN ticket_id TEXT");
+    }
+    if int(c.execute("PRAGMA user_version").fetchone()[0]) < 3 {
+        backfill_tickets(c);
+        c.execute("PRAGMA user_version = 3");
+    }
     c.execute(
         "INSERT OR IGNORE INTO event_state (event_id, sold) SELECT e.id, (SELECT COUNT(*) FROM "
         "claims k WHERE k.event_id = e.id AND k.sold = 1) FROM events e WHERE e.id NOT IN (SELECT "
-        "event_id FROM event_state)"
+        "event_id FROM event_state)",
     );
 }
 
@@ -1230,8 +1330,10 @@ impl is_sold_out(e: Event) -> bool {
 }
 
 impl user_tickets(c: sqlite3.Connection | None, user_id: int, event_id: int, now: int) -> int {
-    sql = "SELECT COALESCE(SUM(qty), 0) FROM holds WHERE user_id = ? AND event_id = ? AND (status "
-        "= 'purchased' OR (status = 'active' AND (pay_state <> 0 OR expires_at > ?)))";
+    sql = "SELECT (SELECT COALESCE(SUM(qty), 0) FROM holds WHERE user_id = ?1 AND event_id = ?2 "
+        "AND status = 'active' AND (pay_state <> 0 OR expires_at > ?3)) + (SELECT COUNT(*) FROM "
+        "tickets WHERE owner_id = ?1 AND event_id = ?2) + (SELECT COUNT(*) FROM listings WHERE "
+        "buyer_id = ?1 AND event_id = ?2 AND pay_state <> 0)";
     if c is None {
         return int(query(sql, (user_id, event_id, now))[0][0]);
     }
@@ -1360,8 +1462,7 @@ impl queue_join(user: User, eid_text: str) -> Reply {
             raise Abort();
         }
         r = c.execute(
-            "SELECT position FROM queue_entries WHERE event_id = ? AND user_id = ?",
-            (e.id, user.id),
+            "SELECT position FROM queue_entries WHERE event_id = ? AND user_id = ?", (e.id, user.id)
         ).fetchone();
         if r is not None {
             p = int(r[0]);
@@ -1443,6 +1544,14 @@ impl hold_seats(user: User, e: Event, v: Venue, body: dict[str, any]) -> Reply {
         return err(409, "sold_out");
     }
     marks = ",".join(["?" for s in seats]);
+    known_sold = sold_cache.get(e.id);
+    if known_sold is not None {
+        for s in seats {
+            if s in known_sold {
+                return err(409, "unavailable");
+            }
+        }
+    }
     taken_sql = "SELECT COUNT(*) FROM claims WHERE event_id = ? AND (sold = 1 OR expires_at > ?) "
         "AND seat IN ("
         + marks
@@ -1454,7 +1563,15 @@ impl hold_seats(user: User, e: Event, v: Venue, body: dict[str, any]) -> Reply {
     }
     args: list[any] = [e.id, asked_at];
     args.extend(seats);
-    if int(query(taken_sql, tuple(args))[0][0]) > 0 {
+    found = query(
+        "SELECT seat, sold FROM claims WHERE event_id = ? AND (sold = 1 OR expires_at > ?) AND "
+        "seat IN ("
+            + marks
+            + ")",
+        tuple(args),
+    );
+    if len(found) > 0 {
+        note_sold(e.id, [str(f[0]) for f in found if int(f[1]) == 1]);
         return err(409, "unavailable");
     }
     amount = e.price_cents * n;
@@ -1530,9 +1647,7 @@ impl hold_tickets(user: User, e: Event, body: dict[str, any]) -> Reply {
     hold_id = new_id("h_");
     def work(c: sqlite3.Connection) -> Reply {
         now = now_ms();
-        st = c.execute(
-            "SELECT sold, held FROM event_state WHERE event_id = ?", (e.id,)
-        ).fetchone();
+        st = c.execute("SELECT sold, held FROM event_state WHERE event_id = ?", (e.id,)).fetchone();
         if st is None {
             raise Abort();
         }
@@ -1585,7 +1700,7 @@ impl order_json(
     seats_json: str,
     qty: int,
     amount: int,
-    created: int
+    created: int,
 ) -> dict[str, any] {
     out: dict[str, any] = {
         "orderId": order_id,
@@ -1646,4 +1761,451 @@ impl admit_due {
     for r in rows {
         admit_one(int(r[0]));
     }
+}
+
+impl make_tickets(
+    c: sqlite3.Connection,
+    order_id: str,
+    event_id: int,
+    owner_id: int,
+    seats: list[any],
+    qty: int,
+    face: int,
+    now: int,
+) {
+    rows: list[tuple[any, ...]] = [];
+    stem = new_id("t_");
+    if len(seats) > 0 {
+        k = 0;
+        for s in seats {
+            k += 1;
+            rows.append((stem + str(k), event_id, str(s), owner_id, face, order_id, now));
+        }
+    } else {
+        for i in range(qty) {
+            rows.append((stem + str(i + 1), event_id, None, owner_id, face, order_id, now));
+        }
+    }
+    c.executemany(
+        "INSERT INTO tickets (id, event_id, seat, owner_id, face_cents, order_id, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    );
+}
+
+impl backfill_tickets(c: sqlite3.Connection) {
+    orders = c.execute(
+        "SELECT o.id, o.event_id, o.user_id, o.seats, o.qty, o.amount_cents, o.created_at FROM "
+        "orders o WHERE o.ticket_id IS NULL AND NOT EXISTS (SELECT 1 FROM tickets t WHERE "
+        "t.order_id = o.id)",
+    ).fetchall();
+    for o in orders {
+        seats: list[any] = json.loads(str(o[3]));
+        qty = int(o[4]);
+        if qty < 1 {
+            qty = max(1, len(seats));
+        }
+        make_tickets(c, str(o[0]), int(o[1]), int(o[2]), seats, qty, int(o[5]) // qty, int(o[6]));
+    }
+    if len(orders) > 0 {
+        log("made tickets for " + str(len(orders)) + " earlier orders");
+    }
+}
+
+impl my_tickets(user: User) -> Reply {
+    rows = query(
+        "SELECT id, event_id, seat, listing_id, face_cents FROM tickets WHERE owner_id = ? ORDER "
+        "BY created_at, id",
+        (user.id,),
+    );
+    out: list[dict[str, any]] = [];
+    for r in rows {
+        t: dict[str, any] = {
+            "ticketId": str(r[0]),
+            "eventId": int(r[1]),
+            "seat": None if r[2] is None else str(r[2]),
+            "status": "owned" if r[3] is None else "listed",
+            "faceCents": int(r[4]),
+        };
+        if r[3] is not None {
+            t["listingId"] = str(r[3]);
+        }
+        out.append(t);
+    }
+    return ok(200, {"tickets": out});
+}
+
+impl create_listing(user: User, ticket_id: str, body: any) -> Reply {
+    if len(query("SELECT 1 FROM tickets WHERE id = ? AND owner_id = ?", (ticket_id, user.id)))
+        == 0
+    {
+        return err(404, "ticket_not_found");
+    }
+    if not isinstance(body, dict) {
+        return err(400, "bad_request");
+    }
+    pv: any = body.get("priceCents");
+    if not is_int(pv) or pv < 1 or pv > 100000000000 {
+        return err(400, "invalid_price");
+    }
+    price = int(pv);
+    listing_id = new_id("l_");
+    def work(c: sqlite3.Connection) -> Reply {
+        t = c.execute(
+            "SELECT owner_id, event_id, seat, face_cents, listing_id FROM tickets WHERE id = ?",
+            (ticket_id,),
+        ).fetchone();
+        if t is None or int(t[0]) != user.id {
+            return err(404, "ticket_not_found");
+        }
+        e = get_event(int(t[1]));
+        cap = 120 if e is None else e.resale_cap;
+        if price * 100 > int(t[3]) * cap {
+            return err(422, "above_cap");
+        }
+        if t[4] is not None {
+            return err(409, "already_listed");
+        }
+        now = now_ms();
+        c.execute(
+            "INSERT INTO listings (id, ticket_id, event_id, seller_id, seat, price_cents, status, "
+            "created_at) VALUES (?, ?, ?, ?, ?, ?, 'open', ?)",
+            (listing_id, ticket_id, int(t[1]), user.id, t[2], price, now),
+        );
+        c.execute("UPDATE tickets SET listing_id = ? WHERE id = ?", (listing_id, ticket_id));
+        return ok(201, {"listingId": listing_id, "ticketId": ticket_id, "priceCents": price});
+    }
+    return run_tx(work);
+}
+
+impl withdraw_listing(user: User, listing_id: str) -> Reply {
+    def work(c: sqlite3.Connection) -> Reply {
+        r = c.execute(
+            "SELECT seller_id, status, pay_state, ticket_id FROM listings WHERE id = ?",
+            (listing_id,),
+        ).fetchone();
+        if r is None or int(r[0]) != user.id {
+            return err(404, "listing_not_found");
+        }
+        if str(r[1]) == "withdrawn" {
+            return Reply(204, "");
+        }
+        if str(r[1]) != "open" {
+            return err(409, "sold");
+        }
+        if int(r[2]) != 0 {
+            return err(409, "payment_in_progress");
+        }
+        c.execute("UPDATE listings SET status = 'withdrawn' WHERE id = ?", (listing_id,));
+        c.execute(
+            "UPDATE tickets SET listing_id = NULL WHERE id = ? AND listing_id = ?",
+            (str(r[3]), listing_id),
+        );
+        return Reply(204, "");
+    }
+    return run_tx(work);
+}
+
+impl event_listings(eid_text: str) -> Reply {
+    e = get_event(parse_id(eid_text));
+    if e is None {
+        return err(404, "event_not_found");
+    }
+    rows = query(
+        "SELECT id, ticket_id, seat, price_cents FROM listings WHERE event_id = ? AND status = "
+        "'open' ORDER BY created_at, id LIMIT 5000",
+        (e.id,),
+    );
+    out: list[dict[str, any]] = [];
+    for r in rows {
+        out.append({
+            "listingId": str(r[0]),
+            "ticketId": str(r[1]),
+            "seat": None if r[2] is None else str(r[2]),
+            "priceCents": int(r[3]),
+        });
+    }
+    return ok(200, {"listings": out});
+}
+
+impl claim_listing(user_id: int, listing_id: str, lead_before: int) -> Reply {
+    def work(c: sqlite3.Connection) -> Reply {
+        r = c.execute(
+            "SELECT seller_id, status, pay_state, pay_until, buyer_id, price_cents, event_id, "
+            "pay_since FROM listings WHERE id = ?",
+            (listing_id,),
+        ).fetchone();
+        if r is None {
+            return err(404, "listing_not_found");
+        }
+        if str(r[1]) != "open" {
+            return err(409, "sold");
+        }
+        if int(r[0]) == user_id {
+            return err(409, "own_listing");
+        }
+        now = now_ms();
+        since = now;
+        if int(r[2]) != 0 {
+            if int(r[4]) != user_id or int(r[3]) > now {
+                return Reply(-1, "");
+            }
+            since = int(r[7]);
+        } else {
+            e = get_event(int(r[6]));
+            limit = 8 if e is None else e.per_user_limit;
+            if user_tickets(c, user_id, int(r[6]), now) + 1 > limit {
+                return err(409, "limit_exceeded");
+            }
+        }
+        if now > lead_before {
+            return err(503, "payment_unavailable");
+        }
+        c.execute(
+            "UPDATE listings SET pay_state = 1, pay_until = ?, pay_since = ?, buyer_id = ? WHERE "
+            "id = ?",
+            (now + PAY_LOCK_MS, since, user_id, listing_id),
+        );
+        return Reply(0, str(int(r[5])));
+    }
+    return run_tx(work);
+}
+
+impl finalize_resale(listing_id: str, buyer_id: int, charge_id: str) -> Reply {
+    def work(c: sqlite3.Connection) -> Reply {
+        r = c.execute(
+            "SELECT status, buyer_id, pay_state, ticket_id, event_id, seat, price_cents, "
+            "seller_id, order_id FROM listings WHERE id = ?",
+            (listing_id,),
+        ).fetchone();
+        if r is None {
+            return err(409, "sold");
+        }
+        ticket_id = str(r[3]);
+        price = int(r[6]);
+        if str(r[0]) == "sold" and int(r[1]) == buyer_id and r[8] is not None {
+            return ok(201, {"orderId": str(r[8]), "ticketId": ticket_id, "priceCents": price});
+        }
+        if str(r[0]) != "open" or (int(r[2]) != 0 and int(r[1]) != buyer_id) {
+            log("charge " + charge_id + " for listing " + listing_id + " that is gone");
+            return err(409, "sold");
+        }
+        t = c.execute("SELECT owner_id FROM tickets WHERE id = ?", (ticket_id,)).fetchone();
+        if t is None or int(t[0]) != int(r[7]) {
+            log("charge " + charge_id + " for listing " + listing_id + " whose ticket moved");
+            return err(409, "sold");
+        }
+        now = now_ms();
+        order_id = new_id("o_");
+        seats_json = "[]" if r[5] is None else json.dumps([str(r[5])]);
+        c.execute(
+            "INSERT INTO orders (id, hold_id, user_id, event_id, seats, amount_cents, charge_id, "
+            "created_at, qty, ticket_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+            (
+                order_id,
+                listing_id,
+                buyer_id,
+                int(r[4]),
+                seats_json,
+                price,
+                charge_id,
+                now,
+                ticket_id,
+            ),
+        );
+        c.execute(
+            "UPDATE tickets SET owner_id = ?, listing_id = NULL WHERE id = ?", (buyer_id, ticket_id)
+        );
+        c.execute(
+            "UPDATE listings SET status = 'sold', pay_state = 0, pay_until = 0, buyer_id = ?, "
+            "order_id = ? WHERE id = ?",
+            (buyer_id, order_id, listing_id),
+        );
+        return ok(201, {"orderId": order_id, "ticketId": ticket_id, "priceCents": price});
+    }
+    return run_tx(work);
+}
+
+impl resale_failed(listing_id: str, buyer_id: int, pay_state: int, retry_at: int) {
+    def work(c: sqlite3.Connection) -> Reply {
+        c.execute(
+            "UPDATE listings SET pay_state = ?, pay_until = ?, buyer_id = ? WHERE id = ? AND "
+            "status = 'open' AND buyer_id = ? AND pay_state <> 0",
+            (pay_state, retry_at, buyer_id if pay_state != 0 else 0, listing_id, buyer_id),
+        );
+        return Reply(0, "");
+    }
+    run_tx(work);
+}
+
+impl resale_pay(listing_id: str, buyer_id: int, amount: int) -> Reply {
+    (outcome, charge_id) = charge(listing_id, listing_id + ":" + str(buyer_id), amount);
+    if outcome == "ok" {
+        return finalize_resale(listing_id, buyer_id, charge_id);
+    }
+    if outcome == "declined" {
+        resale_failed(listing_id, buyer_id, 0, 0);
+        return err(402, "payment_declined");
+    }
+    if outcome == "down" {
+        resale_failed(listing_id, buyer_id, 0, 0);
+        return err(503, "payment_unavailable");
+    }
+    resale_failed(listing_id, buyer_id, 2, now_ms() + 3000);
+    return err(503, "payment_unavailable");
+}
+
+impl buy_listing(user: User, listing_id: str) -> Reply {
+    started = now_ms();
+    while True {
+        rows = query(
+            "SELECT pay_state, buyer_id, pay_until, status, seller_id FROM listings WHERE id = ?",
+            (listing_id,),
+        );
+        busy = len(rows) > 0
+            and str(rows[0][3]) == "open"
+            and int(rows[0][4]) != user.id
+            and int(rows[0][0]) != 0
+            and (int(rows[0][1]) != user.id or int(rows[0][2]) > now_ms());
+        if not busy {
+            r = claim_listing(user.id, listing_id, started + 2000);
+            if r.status == 0 {
+                return resale_pay(listing_id, user.id, int(r.body));
+            }
+            if r.status != -1 {
+                return r;
+            }
+        }
+        if now_ms() > started + 13000 {
+            return err(503, "payment_unavailable");
+        }
+        time.sleep(0.1);
+    }
+}
+
+impl recover_listing(listing_id: str, buyer_id: int, since: int) {
+    try {
+        if now_ms() > since + 120000 {
+            resale_failed(listing_id, buyer_id, 0, 0);
+        } else {
+            r = claim_listing(buyer_id, listing_id, FAR);
+            if r.status == 0 {
+                resale_pay(listing_id, buyer_id, int(r.body));
+            }
+        }
+    } except Exception as ex {
+        log("recovery of " + listing_id + " failed: " + str(ex));
+    } finally {
+        if listing_id in recovering {
+            recovering.pop(listing_id);
+        }
+    }
+}
+
+impl note_sold(event_id: int, seats: list[any]) {
+    if len(seats) == 0 {
+        return;
+    }
+    known = sold_cache.get(event_id);
+    if known is None {
+        if len(sold_cache) > 500 {
+            sold_cache.clear();
+        }
+        known = set();
+        sold_cache[event_id] = known;
+    }
+    for s in seats {
+        known.add(str(s));
+    }
+}
+
+impl slow_query(sql: str, params: tuple[any, ...]) -> list[any] {
+    with slow_lock {
+        if len(sconns) == 0 {
+            db();
+            sconns.append(open_conn(2000));
+        }
+        return sconns[0].execute(sql, params).fetchall();
+    }
+}
+
+impl checkpoint_due {
+    path = os.path.join(data_dir(), "drop.db-wal");
+    size = 0;
+    try {
+        size = os.path.getsize(path);
+    } except OSError {
+        return;
+    }
+    if size < wal_passive_bytes[0] {
+        return;
+    }
+    now = time.time();
+    if len(cconns) == 0 {
+        db();
+        cconns.append(open_conn(0));
+    }
+    c = cconns[0];
+    try {
+        if size > wal_truncate_bytes[0] and now - last_truncate[0] > 0.3 {
+            last_truncate[0] = now;
+            behind = -1;
+            passes = 0;
+            for i in range(12) {
+                passes += 1;
+                p = c.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall();
+                if len(p) > 0 and int(p[0][0]) == 0 and int(p[0][1]) >= 0 {
+                    behind = int(p[0][1]) - int(p[0][2]);
+                    if behind < 1500 {
+                        break;
+                    }
+                } else {
+                    time.sleep(0.05);
+                }
+            }
+            held = time.time();
+            c.execute("PRAGMA busy_timeout=1500");
+            done = False;
+            try {
+                r = c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall();
+                done = len(r) > 0 and int(r[0][0]) == 0;
+            } finally {
+                c.execute("PRAGMA busy_timeout=0");
+            }
+            if done or time.time() - held > 0.2 {
+                log(
+                    "log of "
+                        + str(size // 1000000)
+                        + (" MB emptied: " if done else " MB not emptied yet: ")
+                        + str(int((held - now) * 1000))
+                        + " ms and "
+                        + str(passes)
+                        + " passes to prepare ("
+                        + str(behind)
+                        + " pages behind), writers held "
+                        + str(int((time.time() - held) * 1000))
+                        + " ms",
+                );
+            }
+        } elif size <= wal_truncate_bytes[0] and now - last_passive[0] > 0.5 {
+            last_passive[0] = now;
+            c.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall();
+        }
+    } except sqlite3.OperationalError as ex {
+        if not is_busy(ex) {
+            raise ex;
+        }
+    }
+}
+
+impl checkpoint_early {
+    helper_role[0] = True;
+    wal_passive_bytes[0] = 8000000;
+    mb = os.environ.get("DROP_WAL_MB", "");
+    wal_truncate_bytes[0] = (int(mb) if mb.isdigit() and int(mb) >= 16 else 1500) * 1000000;
+}
+
+impl big_seat_map(eid_text: str) -> bool {
+    e = get_event(parse_id(eid_text));
+    return e is not None and e.mode != "ga" and e.total > 2000;
 }

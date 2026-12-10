@@ -8,3 +8,6 @@ plugin = "none"
 title = "Canvas"
 lang = "en"
 noscript = "Canvas needs JavaScript."
+
+[memory]
+profile = "rc"

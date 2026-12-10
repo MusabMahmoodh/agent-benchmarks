@@ -260,20 +260,7 @@ BEGIN
   RETURN cardinality(ids);
 END $$;
 
--- After a succeeded charge: hold -> purchased, the order, seats sold, counters. Idempotent (a second call does nothing).
-CREATE OR REPLACE FUNCTION finalize_hold(p_id text, p_order text, p_charge text) RETURNS void
-LANGUAGE plpgsql AS $$
-DECLARE h holds%ROWTYPE; ga boolean;
-BEGIN
-  UPDATE holds SET status = 'purchased', pay_lease_until = NULL WHERE id = p_id AND status = 'active' RETURNING * INTO h;
-  IF NOT FOUND THEN RETURN; END IF;
-  INSERT INTO orders (id, hold_id, user_id, event_id, seats, quantity, amount_cents, charge_id)
-    VALUES (p_order, p_id, h.user_id, h.event_id, h.seats, h.quantity, h.amount_cents, p_charge)
-    ON CONFLICT (hold_id) DO NOTHING;
-  UPDATE seat_claims SET sold = true WHERE hold_id = p_id;
-  SELECT mode = 'ga' INTO ga FROM events WHERE id = h.event_id;
-  UPDATE event_counters c SET sold = c.sold + h.quantity, held = c.held - CASE WHEN ga THEN h.quantity ELSE 0 END WHERE c.event_id = h.event_id;
-END $$;
+-- finalize_hold (after a succeeded charge) is defined below with the tickets, in the change 3 part.
 
 -- Joins the waiting room (or returns the existing place).
 CREATE OR REPLACE FUNCTION join_queue(p_event integer, p_user bigint) RETURNS bigint
@@ -314,6 +301,171 @@ BEGIN
     n := n + 1;
   END LOOP;
   RETURN n;
+END $$;
+
+-- ---------------------------------------------------------------------------------------------------------------
+-- Change 3: tickets and resale
+-- ---------------------------------------------------------------------------------------------------------------
+ALTER TABLE events ADD COLUMN IF NOT EXISTS resale_cap_percent integer NOT NULL DEFAULT 120;
+
+-- One row per bought seat / general-admission ticket. owner_id is THE owner; it changes only in resale_finalize.
+CREATE TABLE IF NOT EXISTS tickets (
+  id         text PRIMARY KEY,
+  event_id   integer NOT NULL,
+  seat_no    integer,                 -- NULL for general admission
+  owner_id   bigint NOT NULL,
+  order_id   text NOT NULL,           -- the order that created the ticket
+  face_cents integer NOT NULL,        -- the face price: what the event charged for it
+  listing_id text,                    -- the open listing of this ticket, if any
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS tickets_owner ON tickets (owner_id);
+CREATE INDEX IF NOT EXISTS tickets_order ON tickets (order_id);
+
+-- A listing is open, sold or withdrawn. While a buyer pays, buyer_id and pay_lease_until are set (the lease).
+CREATE TABLE IF NOT EXISTS listings (
+  id              text PRIMARY KEY,
+  ticket_id       text NOT NULL REFERENCES tickets(id),
+  event_id        integer NOT NULL,
+  seller_id       bigint NOT NULL,
+  price_cents     integer NOT NULL CHECK (price_cents >= 0),
+  status          text NOT NULL DEFAULT 'open' CHECK (status IN ('open','sold','withdrawn')),
+  buyer_id        bigint,
+  pay_lease_until timestamptz,
+  order_id        text,
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  CHECK ((buyer_id IS NULL) = (pay_lease_until IS NULL) OR status = 'sold')
+);
+-- a ticket has at most one open listing, whatever the code does
+CREATE UNIQUE INDEX IF NOT EXISTS listings_open_ticket ON listings (ticket_id) WHERE status = 'open';
+CREATE INDEX IF NOT EXISTS listings_event_open ON listings (event_id) WHERE status = 'open';
+CREATE INDEX IF NOT EXISTS listings_open_lease ON listings (pay_lease_until) WHERE status = 'open' AND pay_lease_until IS NOT NULL;
+
+-- a resale purchase is an order too: no hold, one ticket, one listing
+ALTER TABLE orders ALTER COLUMN hold_id DROP NOT NULL;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS listing_id text;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS ticket_id text;
+CREATE UNIQUE INDEX IF NOT EXISTS orders_listing ON orders (listing_id);
+
+-- one-time backfill: tickets for orders made before change 3
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM schema_state WHERE k = 'backfill3') THEN RETURN; END IF;
+  INSERT INTO tickets (id, event_id, seat_no, owner_id, order_id, face_cents, created_at)
+    SELECT 'tkt_' || replace(gen_random_uuid()::text, '-', ''), o.event_id, s.seat_no, o.user_id, o.id,
+           o.amount_cents / GREATEST(coalesce(o.quantity, cardinality(o.seats)), 1), o.created_at
+      FROM orders o
+      CROSS JOIN LATERAL (SELECT u AS seat_no FROM unnest(o.seats) AS u
+                          UNION ALL
+                          SELECT NULL FROM generate_series(1, CASE WHEN cardinality(o.seats) = 0 THEN coalesce(o.quantity, 0) ELSE 0 END)) s
+     WHERE o.listing_id IS NULL AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.order_id = o.id);
+  INSERT INTO schema_state VALUES ('backfill3', now()::text);
+END $$;
+
+-- After a succeeded charge: hold -> purchased, the order, one ticket per seat, seats sold, counters. Idempotent.
+CREATE OR REPLACE FUNCTION finalize_hold(p_id text, p_order text, p_charge text) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE h holds%ROWTYPE; ga boolean;
+BEGIN
+  UPDATE holds SET status = 'purchased', pay_lease_until = NULL WHERE id = p_id AND status = 'active' RETURNING * INTO h;
+  IF NOT FOUND THEN RETURN; END IF;
+  INSERT INTO orders (id, hold_id, user_id, event_id, seats, quantity, amount_cents, charge_id)
+    VALUES (p_order, p_id, h.user_id, h.event_id, h.seats, h.quantity, h.amount_cents, p_charge)
+    ON CONFLICT (hold_id) DO NOTHING;
+  IF FOUND THEN
+    INSERT INTO tickets (id, event_id, seat_no, owner_id, order_id, face_cents)
+      SELECT 'tkt_' || replace(gen_random_uuid()::text, '-', ''), h.event_id, s.seat_no, h.user_id, p_order, h.amount_cents / GREATEST(h.quantity, 1)
+        FROM (SELECT u AS seat_no FROM unnest(h.seats) AS u
+              UNION ALL
+              SELECT NULL FROM generate_series(1, CASE WHEN cardinality(h.seats) = 0 THEN h.quantity ELSE 0 END)) s;
+  END IF;
+  UPDATE seat_claims SET sold = true WHERE hold_id = p_id;
+  SELECT mode = 'ga' INTO ga FROM events WHERE id = h.event_id;
+  UPDATE event_counters c SET sold = c.sold + h.quantity, held = c.held - CASE WHEN ga THEN h.quantity ELSE 0 END WHERE c.event_id = h.event_id;
+END $$;
+
+-- Resale lock order: listing row, ticket row, user_tickets row. (Creating a listing locks the ticket and inserts a new
+-- listing row, which nobody else can hold.) Holds never touch listings or tickets, so the two orders cannot cross.
+
+-- Lists a ticket. 'ok' | 'not_found' (not this user's ticket) | 'above_cap' | 'already_listed'.
+CREATE OR REPLACE FUNCTION list_ticket(p_id text, p_ticket text, p_user bigint, p_price integer, p_cap_percent integer) RETURNS text
+LANGUAGE plpgsql AS $$
+DECLARE t tickets%ROWTYPE;
+BEGIN
+  -- the row lock serializes listing against a second listing and against the sale of the ticket
+  SELECT * INTO t FROM tickets WHERE id = p_ticket AND owner_id = p_user FOR UPDATE;
+  IF NOT FOUND THEN RETURN 'not_found'; END IF;
+  IF p_price::bigint * 100 > t.face_cents::bigint * p_cap_percent THEN RETURN 'above_cap'; END IF;
+  IF t.listing_id IS NOT NULL THEN RETURN 'already_listed'; END IF;
+  INSERT INTO listings (id, ticket_id, event_id, seller_id, price_cents) VALUES (p_id, p_ticket, t.event_id, p_user, p_price);
+  UPDATE tickets SET listing_id = p_id WHERE id = p_ticket;
+  RETURN 'ok';
+END $$;
+
+-- 'done' | 'not_found' (no such listing of this seller) | 'sold' | 'paying' (a buyer's payment is in flight).
+CREATE OR REPLACE FUNCTION withdraw_listing(p_id text, p_user bigint) RETURNS text
+LANGUAGE plpgsql AS $$
+DECLARE l listings%ROWTYPE;
+BEGIN
+  SELECT * INTO l FROM listings WHERE id = p_id AND seller_id = p_user FOR UPDATE;
+  IF NOT FOUND THEN RETURN 'not_found'; END IF;
+  IF l.status = 'withdrawn' THEN RETURN 'done'; END IF;
+  IF l.status = 'sold' THEN RETURN 'sold'; END IF;
+  IF l.buyer_id IS NOT NULL THEN RETURN 'paying'; END IF;
+  UPDATE listings SET status = 'withdrawn' WHERE id = p_id;
+  UPDATE tickets SET listing_id = NULL WHERE id = l.ticket_id AND listing_id = p_id;
+  RETURN 'done';
+END $$;
+
+-- Takes the listing for one buyer before the charge: the lease, and the buyer's purchase-limit count.
+-- 'ok' | 'not_found' | 'sold' | 'own_listing' | 'limit_exceeded' | 'busy' (somebody's payment is in flight).
+CREATE OR REPLACE FUNCTION resale_reserve(p_id text, p_buyer bigint, p_limit integer, OUT code text, OUT price integer)
+LANGUAGE plpgsql AS $$
+DECLARE l listings%ROWTYPE;
+BEGIN
+  -- every buyer of this listing, through any replica, queues on this row lock: one of them gets the lease
+  SELECT * INTO l FROM listings WHERE id = p_id FOR UPDATE;
+  IF NOT FOUND THEN code := 'not_found'; RETURN; END IF;
+  IF l.status <> 'open' THEN code := 'sold'; RETURN; END IF;
+  IF l.seller_id = p_buyer THEN code := 'own_listing'; RETURN; END IF;
+  price := l.price_cents;
+  IF l.buyer_id IS NOT NULL THEN
+    -- a lapsed lease means "outcome unknown": only the same buyer's attempt (same idempotency key) may continue it
+    IF l.buyer_id = p_buyer AND l.pay_lease_until < clock_timestamp() THEN
+      UPDATE listings SET pay_lease_until = clock_timestamp() + interval '20 seconds' WHERE id = p_id;
+      code := 'ok'; RETURN;
+    END IF;
+    code := 'busy'; RETURN;
+  END IF;
+  INSERT INTO user_tickets AS u (event_id, user_id, n) VALUES (l.event_id, p_buyer, 1)
+    ON CONFLICT (event_id, user_id) DO UPDATE SET n = u.n + 1 WHERE u.n + 1 <= p_limit;
+  IF NOT FOUND OR p_limit < 1 THEN code := 'limit_exceeded'; RETURN; END IF;
+  UPDATE listings SET buyer_id = p_buyer, pay_lease_until = clock_timestamp() + interval '20 seconds' WHERE id = p_id;
+  code := 'ok';
+END $$;
+
+-- A definite "no money taken": the listing is open to everyone again and the buyer's limit count goes back.
+CREATE OR REPLACE FUNCTION resale_release(p_id text, p_buyer bigint) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE ev integer;
+BEGIN
+  UPDATE listings SET buyer_id = NULL, pay_lease_until = NULL WHERE id = p_id AND status = 'open' AND buyer_id = p_buyer
+    RETURNING event_id INTO ev;
+  IF FOUND THEN UPDATE user_tickets u SET n = GREATEST(u.n - 1, 0) WHERE u.event_id = ev AND u.user_id = p_buyer; END IF;
+END $$;
+
+-- After a succeeded charge: listing -> sold, the ticket to the buyer, the order, the seller's limit count. Idempotent.
+CREATE OR REPLACE FUNCTION resale_finalize(p_id text, p_order text, p_charge text) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE l listings%ROWTYPE; seat integer;
+BEGIN
+  UPDATE listings SET status = 'sold', pay_lease_until = NULL, order_id = p_order WHERE id = p_id AND status = 'open' AND buyer_id IS NOT NULL
+    RETURNING * INTO l;
+  IF NOT FOUND THEN RETURN; END IF;
+  UPDATE tickets SET owner_id = l.buyer_id, listing_id = NULL WHERE id = l.ticket_id RETURNING seat_no INTO seat;
+  INSERT INTO orders (id, hold_id, listing_id, ticket_id, user_id, event_id, seats, quantity, amount_cents, charge_id)
+    VALUES (p_order, NULL, p_id, l.ticket_id, l.buyer_id, l.event_id, CASE WHEN seat IS NULL THEN '{}'::integer[] ELSE ARRAY[seat] END, 1, l.price_cents, p_charge);
+  UPDATE user_tickets u SET n = GREATEST(u.n - 1, 0) WHERE u.event_id = l.event_id AND u.user_id = l.seller_id;
 END $$;
 
 SELECT pg_advisory_unlock(727001);

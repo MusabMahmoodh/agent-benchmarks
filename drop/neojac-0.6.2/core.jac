@@ -8,8 +8,8 @@ import os;
 import sys;
 import re;
 import random;
-import urllib.request;
-import urllib.error;
+import urllib.parse;
+import http.client;
 
 glob FAR: int = 9000000000000000,
      PAY_LOCK_MS: int = 20000,
@@ -19,6 +19,16 @@ glob FAR: int = 9000000000000000,
      read_lock: threading.RLock = threading.RLock(),
      conns: list[sqlite3.Connection] = [],
      rconns: list[sqlite3.Connection] = [],
+     sconns: list[sqlite3.Connection] = [],
+     slow_lock: threading.RLock = threading.RLock(),
+     cconns: list[sqlite3.Connection] = [],
+     last_passive: list[float] = [0.0],
+     last_truncate: list[float] = [0.0],
+     wal_passive_bytes: list[int] = [2200000000],
+     helper_role: list[bool] = [False],
+     wal_truncate_bytes: list[int] = [2500000000],
+     sold_cache: dict[int, set[str]] = {},
+     pay_target: list[any] = [],
      place_cache: dict[str, int] = {},
      admit_cache: dict[str, int] = {},
      soldout_cache: dict[int, bool] = {},
@@ -57,7 +67,8 @@ obj Venue {
         seat_count: int,
         sections: list[tuple[str, int, int]],
         by_name: dict[str, tuple[int, int]] = {},
-        seat_ids: list[str] = [];
+        seat_ids: list[str] = [],
+        seats_json: str = "";
 }
 
 obj Event {
@@ -74,7 +85,8 @@ obj Event {
         admit_batch: int = 100,
         admit_interval_ms: int = 1000,
         admission_seconds: int = 600,
-        total: int = 0;
+        total: int = 0,
+        resale_cap: int = 120;
 }
 
 obj Place {
@@ -102,6 +114,16 @@ def open_conn(busy_ms: int) -> sqlite3.Connection;
 def db -> sqlite3.Connection;
 
 def rdb -> sqlite3.Connection;
+
+def slow_query(sql: str, params: tuple[any, ...]) -> list[any];
+
+def checkpoint_due;
+
+def checkpoint_early;
+
+def big_seat_map(eid_text: str) -> bool;
+
+def note_sold(event_id: int, seats: list[any]);
 
 def is_busy(ex: Exception) -> bool;
 
@@ -179,7 +201,15 @@ def hold_seats(user: User, e: Event, v: Venue, body: dict[str, any]) -> Reply;
 
 def hold_tickets(user: User, e: Event, body: dict[str, any]) -> Reply;
 
-def order_json(e: Event | None, order_id: str, event_id: int, seats_json: str, qty: int, amount: int, created: int) -> dict[str, any];
+def order_json(
+    e: Event | None,
+    order_id: str,
+    event_id: int,
+    seats_json: str,
+    qty: int,
+    amount: int,
+    created: int,
+) -> dict[str, any];
 
 def hold_status(status: str, pay_state: int, expires_at: int, now: int) -> str;
 
@@ -193,7 +223,7 @@ def order_reply(c: sqlite3.Connection, order_id: str) -> Reply;
 
 def claim_payment(user_id: int, hold_id: str, any_user: bool, lead_before: int) -> Reply;
 
-def charge(hold_id: str, amount: int) -> tuple[str, str];
+def charge(reference: str, key: str, amount: int) -> tuple[str, str];
 
 def finalize(hold_id: str, charge_id: str) -> Reply;
 
@@ -204,6 +234,39 @@ def pay_and_settle(hold_id: str, amount: int) -> Reply;
 def checkout(user: User, hold_id: str) -> Reply;
 
 def my_orders(user: User) -> Reply;
+
+def make_tickets(
+    c: sqlite3.Connection,
+    order_id: str,
+    event_id: int,
+    owner_id: int,
+    seats: list[any],
+    qty: int,
+    face: int,
+    now: int,
+);
+
+def backfill_tickets(c: sqlite3.Connection);
+
+def my_tickets(user: User) -> Reply;
+
+def create_listing(user: User, ticket_id: str, body: any) -> Reply;
+
+def withdraw_listing(user: User, listing_id: str) -> Reply;
+
+def event_listings(eid_text: str) -> Reply;
+
+def claim_listing(user_id: int, listing_id: str, lead_before: int) -> Reply;
+
+def finalize_resale(listing_id: str, buyer_id: int, charge_id: str) -> Reply;
+
+def resale_failed(listing_id: str, buyer_id: int, pay_state: int, retry_at: int);
+
+def resale_pay(listing_id: str, buyer_id: int, amount: int) -> Reply;
+
+def buy_listing(user: User, listing_id: str) -> Reply;
+
+def recover_listing(listing_id: str, buyer_id: int, since: int);
 
 def expire_due -> int;
 

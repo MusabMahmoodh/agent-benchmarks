@@ -26,3 +26,7 @@ button { padding: 0.45rem 0.8rem; font-size: 1rem; cursor: pointer; }
 .seat[data-status="mine"] { background: #f5c542; border-color: #b8860b; color: #221; }
 .seat[data-status="held"] { background: #ddd; border-color: #999; color: #666; cursor: not-allowed; }
 .seat[data-status="sold"] { background: #777; border-color: #555; color: #eee; cursor: not-allowed; }
+.ticket { display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; padding: 0.75rem 1rem; border: 1px solid #8886; border-radius: 0.4rem; }
+.ticket .name { font-weight: 600; flex: 1; }
+.resale { display: flex; gap: 0.5rem; align-items: end; }
+.resale-box { margin-top: 1.5rem; }

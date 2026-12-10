@@ -8,6 +8,11 @@ import hmac;
 import secrets;
 import re;
 import signal;
+import sys;
+
+import from c {
+    def prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32;
+}
 
 glob ep: select.epoll = select.epoll(),
      conns: dict[int, Conn] = {},
@@ -20,6 +25,8 @@ glob ep: select.epoll = select.epoll(),
      admin: User = User(id="admin", name="admin"),
      files: dict[str, tuple[str, bytes]] = {},
      stopping: bool = False,
+     build_id: str = "dev",
+     pruned: float = 0.0,
      now: float = 0.0,
      name_re: re.Pattern = re.compile("[a-z0-9_]{3,32}"),
      max_body: int = 8 * 1024 * 1024,
@@ -53,6 +60,8 @@ glob ep: select.epoll = select.epoll(),
          ".ico": "image/x-icon",
          ".txt": "text/plain; charset=utf-8",
      };
+
+def small_pages;
 
 def on_stop(sig: int, frame: any);
 
@@ -110,7 +119,7 @@ def board_at(c: Conn, b: Board, seq: int);
 
 def board_history(c: Conn, r: Req, b: Board);
 
-def restore(c: Conn, r: Req, b: Board, u: User);
+def restore(c: Conn, r: Req, b: Board, u: User, key: str);
 
 def all_comments(c: Conn, b: Board);
 
@@ -126,6 +135,10 @@ def move_cursor(c: Conn, r: Req, b: Board, u: User);
 
 def finish(c: Conn, o: Outcome);
 
+def finish_op(c: Conn, o: Outcome, key: str);
+
+def repeated(c: Conn, r: Req, b: Board, seg: list[str]);
+
 def board_route(c: Conn, r: Req, u: User, seg: list[str]);
 
 def route(c: Conn, r: Req);
@@ -139,6 +152,7 @@ def housekeeping;
 def serve;
 
 with entry {
+    small_pages();
     signal.signal(signal.SIGTERM, on_stop);
     signal.signal(signal.SIGINT, on_stop);
     signal.signal(signal.SIGPIPE, signal.SIG_IGN);
@@ -160,6 +174,11 @@ with entry {
     for iid in load_image_ids() {
         images[iid] = True;
     }
+    load_ops();
     load_files(os.environ.get("CANVAS_SITE", "site"), "/");
+    named = files.get("/build.txt");
+    if named is not None {
+        build_id = named[1].decode("utf-8").strip() or "dev";
+    }
     serve();
 }

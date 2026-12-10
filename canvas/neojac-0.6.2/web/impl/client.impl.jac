@@ -24,10 +24,13 @@ impl say(message: str) {
     }
 }
 
-impl request(method: str, path: str, body: any, done: Callable[[int, any], None]) {
+impl request(method: str, path: str, body: any, done: Callable[[int, any], None], key: str = "") {
     headers: dict[str, str] = {};
     if token != "" {
         headers["Authorization"] = "Bearer " + token;
+    }
+    if key != "" {
+        headers["X-Op-Key"] = key;
     }
     opts: dict[str, any] = {"method": method, "headers": headers};
     if body is not None {
@@ -45,6 +48,9 @@ impl request(method: str, path: str, body: any, done: Callable[[int, any], None]
                         } except Exception {
                             data = None;
                         }
+                    }
+                    if not away(int(r.status)) {
+                        last_ok = float(Date.now());
                     }
                     done(int(r.status), data);
                 },
@@ -254,6 +260,14 @@ impl show_board {
     hist_pick = -1;
     hist_top = 0;
     hist_low = 0;
+    online = True;
+    loaded = False;
+    gone = {};
+    fails = 0;
+    beat_at = 0.0;
+    last_ok = float(Date.now());
+    load_view();
+    load_queue();
     bar = header(top);
     tool_button(bar, "select", "Select");
     tool_button(bar, "rect", "Rectangle");
@@ -265,8 +279,8 @@ impl show_board {
     text.setAttribute("placeholder", "Text of the selected shape");
     text.addEventListener("keydown", on_text_key);
     ui["text"] = text;
-    gone = add(bar, make("button", "", "delete-selected", "Delete"));
-    gone.addEventListener("click", lambda (e: any) { delete_picked(); });
+    remover = add(bar, make("button", "", "delete-selected", "Delete"));
+    remover.addEventListener("click", lambda (e: any) { delete_picked(); });
     add(bar, make("span", "muted", "", "Shapes:"));
     ui["count"] = add(bar, make("span", "", "shape-count", "0"));
     ui["title"] = add(bar, make("span", "muted"));
@@ -281,8 +295,11 @@ impl show_board {
     canvas.addEventListener("mousedown", on_down);
     canvas.addEventListener("mousemove", on_hover);
     canvas.addEventListener("wheel", on_wheel, {"passive": False});
+    status_bar(top);
     choose("select");
+    queue_changed();
     load_board();
+    pump();
 }
 
 impl load_board {
@@ -301,10 +318,17 @@ impl load_board {
                     shapes[String(s.id)] = s;
                 }
                 seq = int(data.seq);
+                loaded = True;
+                overlay_ops();
                 title: any = ui.get("title");
                 title.textContent = String(data.name);
                 document.title = String(data.name) + " - Canvas";
                 repaint();
+                if want_pick != "" and want_pick in shapes {
+                    pick(want_pick);
+                }
+                want_pick = "";
+                came_online();
                 open_stream();
                 load_notes();
                 if hist_open {
@@ -317,6 +341,9 @@ impl load_board {
                 say("There is no such board.");
             } else {
                 say(reason(status, data, "The board could not be loaded"));
+                if away(status) {
+                    went_offline();
+                }
                 setTimeout(lambda { load_board(); }, 1500);
             }
         },
@@ -333,6 +360,7 @@ impl stop_stream {
 impl open_stream {
     stop_stream();
     wanted = board_id;
+    stream_at = float(Date.now());
     es: any = Reflect.construct(
         EventSource, ["/api/boards/" + wanted + "/events?since=" + String(seq)]
     );
@@ -346,22 +374,19 @@ impl open_stream {
         if source is es {
             es.close();
             source = None;
-            setTimeout(
-                lambda {
-                    if source is None and wanted == board_id and ui.get("canvas") is not None {
-                        open_stream();
-                        load_notes();
-                    }
-                },
-                1000,
-            );
+            beat();
         }
     };
 }
 
 impl on_event(ev: any) {
     kind = String(ev.kind);
-    if kind == "shape" {
+    last_ok = float(Date.now());
+    if kind == "hello" {
+        if ev.build {
+            saw_build(String(ev.build));
+        }
+    } elif kind == "shape" {
         if int(ev.seq) > seq {
             seq = int(ev.seq);
         }
@@ -382,6 +407,9 @@ impl on_event(ev: any) {
         if sid in notes {
             del notes[sid];
         }
+        if sid in held {
+            del held[sid];
+        }
         if sid in shapes {
             del shapes[sid];
             paint(sid);
@@ -394,6 +422,9 @@ impl on_event(ev: any) {
 
 impl take_shape(s: any) {
     sid = String(s.id);
+    if sid in gone {
+        return;
+    }
     old: any = shapes.get(sid);
     if old is not None and int(old.version) >= int(s.version) {
         return;
@@ -632,22 +663,35 @@ impl new_id -> str {
     return out;
 }
 
-impl enqueue(
-    method: str, path: str, body: dict[str, any] | None, sid: str, done: Callable[[int, any], None]
-) {
+impl enqueue(method: str, path: str, body: dict[str, any] | None, sid: str, kind: str, mark: int) {
     if method == "PATCH" and len(ops) > 0 and body is not None {
         last = ops[len(ops) - 1];
         into = last.body;
-        if last.method == "PATCH" and last.sid == sid and not last.sent and into is not None {
+        if last.method == "PATCH"
+            and last.sid == sid
+            and last.mark == 0
+            and not last.sent
+            and into is not None
+        {
             for key in body {
                 into[key] = body[key];
             }
-            last.done = done;
+            if mark != 0 {
+                last.mark = mark;
+            }
+            queue_changed();
             return;
         }
     }
-    ops.append(Op(method=method, path=path, body=body, sid=sid, done=done));
+    ops.append(
+        Op(method=method, path=path, body=body, sid=sid, kind=kind, mark=mark, key=new_id())
+    );
+    queue_changed();
     pump();
+}
+
+impl away(status: int) -> bool {
+    return status == 0 or status == 502 or status == 503 or status == 504 or status >= 520;
 }
 
 impl pump {
@@ -663,18 +707,591 @@ impl pump {
         op.body,
         lambda (status: int, data: any) {
             busy = False;
-            if status == 0 {
+            if len(ops) == 0 or ops[0] is not op {
+                return;
+            }
+            if away(status) {
                 op.sent = False;
-                say("The server cannot be reached; trying again.");
-                setTimeout(lambda { pump(); }, 1000);
+                went_offline();
+                return;
+            }
+            if status == 401 {
+                op.sent = False;
+                save_queue();
+                keep_session("", "");
+                show();
                 return;
             }
             ops.pop(0);
-            finish = op.done;
-            finish(status, data);
+            queue_changed();
+            settle(op, status, data);
+            came_online();
             pump();
         },
+        op.key,
     );
+}
+
+impl settle(op: Op, status: int, data: any) {
+    sid = op.sid;
+    if op.kind == "patch" {
+        if status == 200 and data is not None {
+            say("");
+            take_shape(data);
+        } elif status == 404 {
+            say("That shape was deleted.");
+        } else {
+            say(reason(status, data, "The change was not saved"));
+        }
+        if op.mark != 0 {
+            release(sid, op.mark);
+        }
+    } elif op.kind == "create" {
+        if (status == 201 or status == 200) and data is not None {
+            say("");
+            take_shape(data);
+        } else {
+            say(reason(status, data, "The shape was not created"));
+            now: any = shapes.get(sid);
+            if now is not None and int(now.version) == 0 {
+                del shapes[sid];
+                paint(sid);
+                counted();
+            }
+        }
+    } elif op.kind == "delete" {
+        if sid in gone {
+            del gone[sid];
+        }
+        if status == 204 or status == 404 {
+            say("");
+        } else {
+            say(reason(status, data, "The shape was not deleted"));
+            load_board();
+        }
+    } elif op.kind == "note" {
+        if status == 201 and data is not None {
+            say("");
+            take_note(data);
+        } elif status == 200 {
+            say("");
+            load_notes();
+        } else {
+            say(reason(status, data, "The comment was not added"));
+        }
+    } elif op.kind == "restore" {
+        if status == 200 {
+            say("");
+        } else {
+            say(reason(status, data, "The board was not restored"));
+        }
+    }
+}
+
+impl queue_changed {
+    box: any = ui.get("pending");
+    if box is not None {
+        box.textContent = String(len(ops));
+    }
+    if not save_due {
+        save_due = True;
+        setTimeout(lambda { save_queue(); }, 150);
+    }
+}
+
+impl save_queue {
+    save_due = False;
+    if board_id == "" or ui.get("canvas") is None {
+        return;
+    }
+    name = "canvas_queue:" + board_id;
+    try {
+        if len(ops) == 0 {
+            localStorage.removeItem(name);
+            return;
+        }
+        items: list[any] = [];
+        for op in ops {
+            items.append({
+                "method": op.method,
+                "path": op.path,
+                "body": op.body,
+                "sid": op.sid,
+                "kind": op.kind,
+                "key": op.key,
+            });
+        }
+        localStorage.setItem(name, JSON.stringify({"user": me_name, "ops": items}));
+    } except Exception {}
+}
+
+impl load_queue {
+    try {
+        text: any = localStorage.getItem("canvas_queue:" + board_id);
+        if not bool(text) {
+            return;
+        }
+        data: any = JSON.parse(String(text));
+        if String(data.user) != me_name {
+            return;
+        }
+        for item in data.ops {
+            body: dict[str, any] | None = None;
+            raw: any = item.body;
+            if bool(raw) {
+                made: dict[str, any] = {};
+                for k in Object.keys(raw) {
+                    made[String(k)] = raw[k];
+                }
+                body = made;
+            }
+            ops.append(
+                Op(
+                    method=String(item.method),
+                    path=String(item.path),
+                    body=body,
+                    sid=String(item.sid),
+                    kind=String(item.kind),
+                    key=String(item.key),
+                ),
+            );
+        }
+    } except Exception {
+        ops = [];
+    }
+}
+
+impl overlay_ops {
+    for op in ops {
+        body = op.body;
+        sid = op.sid;
+        if op.kind == "create" and body is not None {
+            if sid not in shapes {
+                ghost: any = JSON.parse(JSON.stringify(body));
+                ghost.frameId = None;
+                ghost.version = 0;
+                shapes[sid] = ghost;
+            }
+        } elif op.kind == "patch" and body is not None {
+            if sid in shapes {
+                marks += 1;
+                op.mark = marks;
+                k = Hold(mark=marks);
+                if "x" in body {
+                    k.x = float(body["x"]);
+                }
+                if "y" in body {
+                    k.y = float(body["y"]);
+                }
+                if "w" in body {
+                    k.w = float(body["w"]);
+                }
+                if "h" in body {
+                    k.h = float(body["h"]);
+                }
+                if "text" in body {
+                    k.text = String(body["text"]);
+                }
+                hold_on(sid, k);
+            }
+        } elif op.kind == "delete" {
+            gone[sid] = True;
+            if sid in shapes {
+                del shapes[sid];
+            }
+            if sid in held {
+                del held[sid];
+            }
+        }
+    }
+}
+
+impl hold_on(sid: str, k: Hold) {
+    old = held.get(sid);
+    if old is not None {
+        if k.x is None {
+            k.x = old.x;
+        }
+        if k.y is None {
+            k.y = old.y;
+        }
+        if k.w is None {
+            k.w = old.w;
+        }
+        if k.h is None {
+            k.h = old.h;
+        }
+        if k.text is None {
+            k.text = old.text;
+        }
+    }
+    held[sid] = k;
+}
+
+impl show_status {
+    box: any = ui.get("status");
+    if box is not None {
+        box.textContent = "online" if online else "offline";
+        box.className = "net on" if online else "net off";
+    }
+}
+
+impl went_offline {
+    if online {
+        online = False;
+        fails = 0;
+        show_status();
+    }
+}
+
+impl came_online {
+    last_ok = float(Date.now());
+    if not online {
+        online = True;
+        show_status();
+        if loaded and ui.get("canvas") is not None {
+            open_stream();
+            load_notes();
+        }
+        pump();
+    }
+}
+
+impl beat {
+    if beat_busy {
+        return;
+    }
+    beat_busy = True;
+    beat_at = float(Date.now());
+    ctl: any = Reflect.construct(AbortController, []);
+    timer = setTimeout(lambda { ctl.abort(); }, 4000);
+    fetch("/healthz", {"cache": "no-store", "signal": ctl.signal}).then(
+        lambda (r: any) -> any {
+            return r.text().then(
+                lambda (t: any) {
+                    clearTimeout(timer);
+                    beat_busy = False;
+                    data: any = None;
+                    try {
+                        data = JSON.parse(t);
+                    } except Exception {
+                        data = None;
+                    }
+                    if int(r.status) == 200 and data is not None and data.ok {
+                        if data.build {
+                            saw_build(String(data.build));
+                        }
+                        came_online();
+                    } else {
+                        went_offline();
+                    }
+                },
+            );
+        },
+    ).catch(
+        lambda (e: any) {
+            clearTimeout(timer);
+            beat_busy = False;
+            went_offline();
+        },
+    );
+}
+
+impl tick {
+    if ui.get("canvas") is None {
+        return;
+    }
+    stamp = float(Date.now());
+    if not online {
+        if stamp - beat_at >= (1000.0 if fails < 20 else 3000.0) {
+            fails += 1;
+            beat();
+        }
+    } else {
+        if stamp - last_ok >= 5000.0 and stamp - beat_at >= 5000.0 {
+            beat();
+        }
+        if source is None and loaded and stamp - stream_at >= 1000.0 {
+            open_stream();
+            load_notes();
+        }
+        if len(ops) > 0 and not busy {
+            pump();
+        }
+    }
+    if new_build != "" and drag is None {
+        waited = stamp - build_seen;
+        if (waited >= 3000.0 and stamp - last_input >= 2000.0) or waited >= 20000.0 {
+            reload_page();
+        }
+    }
+}
+
+impl saw_build(name: str) {
+    if name == "" or name == my_build or name == new_build {
+        return;
+    }
+    if String(sessionStorage.getItem("canvas_reloaded") or "") == name {
+        return;
+    }
+    new_build = name;
+    build_seen = float(Date.now());
+}
+
+impl reload_page {
+    sessionStorage.setItem("canvas_reloaded", new_build);
+    new_build = "";
+    save_queue();
+    save_view();
+    window.location.reload();
+}
+
+impl save_view {
+    sessionStorage.setItem(
+        "canvas_view", JSON.stringify({"board": board_id, "ox": ox, "oy": oy, "picked": picked})
+    );
+}
+
+impl load_view {
+    want_pick = "";
+    try {
+        text: any = sessionStorage.getItem("canvas_view");
+        if not bool(text) {
+            return;
+        }
+        sessionStorage.removeItem("canvas_view");
+        data: any = JSON.parse(String(text));
+        if String(data.board) == board_id {
+            ox = float(data.ox);
+            oy = float(data.oy);
+            want_pick = String(data.picked);
+        }
+    } except Exception {}
+}
+
+impl status_bar(top: any) {
+    foot = add(top, make("div", "foot"));
+    ui["status"] = add(foot, make("span", "net on", "connection-status", "online"));
+    add(foot, make("span", "muted", "", "Edits waiting to be sent:"));
+    ui["pending"] = add(foot, make("span", "", "pending-count", "0"));
+    add(foot, make("span", "grow"));
+    add(foot, make("span", "muted", "", "Build"));
+    add(foot, make("span", "", "build-id", my_build));
+}
+
+impl export_png {
+    pics: dict[str, any] = {};
+    left = 0;
+    for sid in shapes {
+        s: any = shapes[sid];
+        if String(s["type"]) == "image" {
+            src = "/images/" + String(s.imageId);
+            if src not in pics {
+                pics[src] = document.createElement("img");
+                left += 1;
+            }
+        }
+    }
+    if left == 0 {
+        draw_png(pics);
+        return;
+    }
+    ready = lambda (e: any) {
+        left -= 1;
+        if left == 0 {
+            draw_png(pics);
+        }
+    };
+    for src in list(pics.keys()) {
+        pic: any = pics[src];
+        pic.onload = ready;
+        pic.onerror = ready;
+        pic.src = src;
+    }
+}
+
+impl draw_png(pics: dict[str, any]) {
+    lo_x = 0.0;
+    lo_y = 0.0;
+    hi_x = 0.0;
+    hi_y = 0.0;
+    first = True;
+    for sid in shapes {
+        box = box_of(sid);
+        a = min(box[0], box[0] + box[2]);
+        b = min(box[1], box[1] + box[3]);
+        c = max(box[0], box[0] + box[2]);
+        d = max(box[1], box[1] + box[3]);
+        if first {
+            lo_x = a;
+            lo_y = b;
+            hi_x = c;
+            hi_y = d;
+            first = False;
+        } else {
+            lo_x = min(lo_x, a);
+            lo_y = min(lo_y, b);
+            hi_x = max(hi_x, c);
+            hi_y = max(hi_y, d);
+        }
+    }
+    wide = hi_x - lo_x + 40.0;
+    tall = hi_y - lo_y + 40.0;
+    scale = min(1.0, 4096.0 / wide, 4096.0 / tall);
+    if scale != scale or wide != wide or tall != tall or wide > 1e12 or tall > 1e12 {
+        say("The board is too large for a picture.");
+        return;
+    }
+    cv: any = document.createElement("canvas");
+    cv.width = max(1, int(Math.round(wide * scale)));
+    cv.height = max(1, int(Math.round(tall * scale)));
+    g: any = cv.getContext("2d");
+    g.fillStyle = "#ffffff";
+    g.fillRect(0, 0, cv.width, cv.height);
+    g.setTransform(scale, 0, 0, scale, (20.0 - lo_x) * scale, (20.0 - lo_y) * scale);
+    for turn in [0, 1] {
+        for sid in shapes {
+            s: any = shapes[sid];
+            kind = String(s["type"]);
+            if (kind == "frame") == (turn == 0) {
+                draw_shape(g, sid, s, kind, pics);
+            }
+        }
+    }
+    wanted = board_id;
+    cv.toBlob(
+        lambda (blob: any) {
+            if not bool(blob) {
+                say("The picture could not be made.");
+                return;
+            }
+            url = String(URL.createObjectURL(blob));
+            link: any = document.createElement("a");
+            link.href = url;
+            link.download = "board-" + wanted + ".png";
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(lambda { URL.revokeObjectURL(url); }, 30000);
+        },
+        "image/png",
+    );
+}
+
+impl draw_shape(g: any, sid: str, s: any, kind: str, pics: dict[str, any]) {
+    box = box_of(sid);
+    x = box[0];
+    y = box[1];
+    w = box[2];
+    h = box[3];
+    left = min(x, x + w);
+    top = min(y, y + h);
+    wide = abs(w);
+    tall = abs(h);
+    color = String(s.color);
+    edge_color = "rgba(0, 0, 0, 0.45)";
+    g.lineWidth = 1;
+    g.setLineDash([]);
+    if kind == "line" {
+        g.strokeStyle = color;
+        g.lineWidth = 3;
+        g.lineCap = "round";
+        g.beginPath();
+        g.moveTo(x, y);
+        g.lineTo(x + w, y + h);
+        g.stroke();
+    } elif kind == "ellipse" {
+        g.fillStyle = color;
+        g.beginPath();
+        g.ellipse(left + wide / 2, top + tall / 2, wide / 2, tall / 2, 0, 0, Math.PI * 2);
+        g.fill();
+        g.strokeStyle = edge_color;
+        g.stroke();
+    } elif kind == "frame" {
+        g.fillStyle = color;
+        g.fillRect(left, top, wide, tall);
+        g.strokeStyle = "#7a8499";
+        g.lineWidth = 2;
+        g.setLineDash([6, 4]);
+        g.strokeRect(left, top, wide, tall);
+        g.setLineDash([]);
+    } elif kind == "image" {
+        pic: any = pics.get("/images/" + String(s.imageId));
+        if pic is not None and bool(pic.complete) and int(pic.naturalWidth) > 0 {
+            g.drawImage(pic, left, top, wide, tall);
+        } else {
+            g.fillStyle = "#ffffff";
+            g.fillRect(left, top, wide, tall);
+            g.strokeStyle = edge_color;
+            g.strokeRect(left, top, wide, tall);
+        }
+    } else {
+        g.fillStyle = color;
+        g.fillRect(left, top, wide, tall);
+        if kind != "sticky" {
+            g.strokeStyle = edge_color;
+            g.strokeRect(left, top, wide, tall);
+        }
+    }
+    words = String(s.text);
+    k = held.get(sid);
+    if k is not None {
+        t = k.text;
+        if t is not None {
+            words = t;
+        }
+    }
+    if words != "" {
+        draw_words(g, words, kind, left, top, wide, tall);
+    }
+}
+
+impl draw_words(g: any, words: str, kind: str, left: float, top: float, wide: float, tall: float) {
+    corner = kind == "sticky" or kind == "frame";
+    pad = 8.0 if corner else 4.0;
+    room = max(wide - 2 * pad, 20.0);
+    g.font = ("600 " if kind == "frame" else "") + "14px system-ui, sans-serif";
+    g.fillStyle = "#4b5563" if kind == "frame" else "#1f2430";
+    g.textBaseline = "top";
+    lines: list[str] = [];
+    for para in words.split("\n") {
+        line = "";
+        for word in para.split(" ") {
+            longer = word if line == "" else line + " " + word;
+            if line != "" and float(g.measureText(longer).width) > room {
+                lines.append(line);
+                line = word;
+            } else {
+                line = longer;
+            }
+        }
+        lines.append(line);
+        if len(lines) > 200 {
+            break;
+        }
+    }
+    high = 17.5;
+    fit = max(1, int(Math.floor(max(tall - 2 * pad, high) / high)));
+    if kind != "line" and len(lines) > fit {
+        lines = lines[:fit];
+    }
+    g.save();
+    if kind != "line" {
+        g.beginPath();
+        g.rect(left, top, max(wide, 1.0), max(tall, 1.0));
+        g.clip();
+    }
+    start = top + pad if corner else top + (tall - high * len(lines)) / 2;
+    for (i, line) in enumerate(lines) {
+        if corner {
+            g.textAlign = "left";
+            g.fillText(line, left + pad, start + high * i);
+        } else {
+            g.textAlign = "center";
+            g.fillText(line, left + wide / 2, start + high * i);
+        }
+    }
+    g.restore();
 }
 
 impl base_path -> str {
@@ -690,25 +1307,7 @@ impl release(sid: str, mark: int) {
 }
 
 impl send_patch(sid: str, body: dict[str, any], mark: int) {
-    enqueue(
-        "PATCH",
-        base_path() + "/" + sid,
-        body,
-        sid,
-        lambda (status: int, data: any) {
-            if status == 200 and data is not None {
-                say("");
-                take_shape(data);
-            } elif status == 404 {
-                say("That shape was deleted.");
-            } else {
-                say(reason(status, data, "The change was not saved"));
-            }
-            if mark != 0 {
-                release(sid, mark);
-            }
-        },
-    );
+    enqueue("PATCH", base_path() + "/" + sid, body, sid, "patch", mark);
 }
 
 impl create_at(kind: str, x: float, y: float) {
@@ -735,26 +1334,7 @@ impl place_new(body: dict[str, any]) {
     paint(sid);
     counted();
     pick(sid);
-    enqueue(
-        "POST",
-        base_path(),
-        body,
-        sid,
-        lambda (status: int, data: any) {
-            if (status == 201 or status == 200) and data is not None {
-                say("");
-                take_shape(data);
-            } else {
-                say(reason(status, data, "The shape was not created"));
-                now: any = shapes.get(sid);
-                if now is not None and int(now.version) == 0 {
-                    del shapes[sid];
-                    paint(sid);
-                    counted();
-                }
-            }
-        },
-    );
+    enqueue("POST", base_path(), body, sid, "create", 0);
 }
 
 impl delete_picked {
@@ -768,19 +1348,8 @@ impl delete_picked {
     }
     paint(sid);
     counted();
-    enqueue(
-        "DELETE",
-        base_path() + "/" + sid,
-        None,
-        sid,
-        lambda (status: int, data: any) {
-            if status == 204 or status == 404 {
-                say("");
-            } else {
-                say(reason(status, data, "The shape was not deleted"));
-            }
-        },
-    );
+    gone[sid] = True;
+    enqueue("DELETE", base_path() + "/" + sid, None, sid, "delete", 0);
 }
 
 impl on_text_key(e: any) {
@@ -798,7 +1367,7 @@ impl on_text_key(e: any) {
         return;
     }
     marks += 1;
-    held[sid] = Hold(mark=marks, text=words);
+    hold_on(sid, Hold(mark=marks, text=words));
     paint(sid);
     send_patch(sid, {"text": words}, marks);
 }
@@ -875,13 +1444,14 @@ impl on_drag(e: any) {
     }
     at = spot(e);
     k = drag_hold(d, at);
+    body = hold_body(k);
     d.moved = True;
-    held[d.sid] = k;
+    hold_on(d.sid, k);
     paint(d.sid);
     stamp = float(Date.now());
     if stamp - d.sent >= 50 {
         d.sent = stamp;
-        send_patch(d.sid, hold_body(k), 0);
+        send_patch(d.sid, body, 0);
     }
     move_cursor(at);
 }
@@ -902,9 +1472,10 @@ impl on_up(e: any) {
     if not d.moved or d.sid not in shapes {
         return;
     }
-    held[d.sid] = k;
+    body = hold_body(k);
+    hold_on(d.sid, k);
     paint(d.sid);
-    send_patch(d.sid, hold_body(k), d.mark);
+    send_patch(d.sid, body, d.mark);
 }
 
 impl on_hover(e: any) {
@@ -923,7 +1494,8 @@ impl move_cursor(at: Point) {
 
 impl send_cursor {
     at = cursor_at;
-    if at is None or board_id == "" or ui.get("canvas") is None {
+    if at is None or board_id == "" or ui.get("canvas") is None or not online {
+        cursor_at = None;
         cursor_timer = False;
         return;
     }
@@ -1049,6 +1621,9 @@ impl hold_body(k: Hold) -> dict[str, any] {
 }
 
 impl side_panel(side: any) {
+    add(side, make("h3", "", "", "Board"));
+    shot = add(side, make("button", "", "export-png", "Export as PNG"));
+    shot.addEventListener("click", lambda (e: any) { export_png(); });
     add(side, make("h3", "", "", "Image"));
     file = add(side, make("input", "", "image-file"));
     file.setAttribute("type", "file");
@@ -1156,20 +1731,7 @@ impl send_note {
         return;
     }
     field.value = "";
-    enqueue(
-        "POST",
-        base_path() + "/" + sid + "/comments",
-        {"text": words},
-        sid,
-        lambda (status: int, data: any) {
-            if status == 201 and data is not None {
-                say("");
-                take_note(data);
-            } else {
-                say(reason(status, data, "The comment was not added"));
-            }
-        },
-    );
+    enqueue("POST", base_path() + "/" + sid + "/comments", {"text": words}, sid, "note", 0);
 }
 
 impl open_history {
@@ -1270,19 +1832,7 @@ impl restore_picked {
         say("Choose a change in the history first.");
         return;
     }
-    enqueue(
-        "POST",
-        "/api/boards/" + board_id + "/restore",
-        {"seq": hist_pick},
-        "",
-        lambda (status: int, data: any) {
-            if status == 200 {
-                say("");
-            } else {
-                say(reason(status, data, "The board was not restored"));
-            }
-        },
-    );
+    enqueue("POST", "/api/boards/" + board_id + "/restore", {"seq": hist_pick}, "", "restore", 0);
 }
 
 impl on_image(e: any) {
@@ -1339,7 +1889,7 @@ impl on_image(e: any) {
         lambda (err: any) {
             field.value = "";
             say("The image was not uploaded.");
-        }
+        },
     );
 }
 

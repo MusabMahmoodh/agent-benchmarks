@@ -39,7 +39,14 @@ graph import {
         release_hold,
         checkout,
         my_orders,
+        my_tickets,
+        create_listing,
+        withdraw_listing,
+        event_listings,
+        buy_listing,
         ensure_sweeper,
+        checkpoint_early,
+        big_seat_map,
     }
     ui.client ++> pages.layout {
         ApiResult,
@@ -50,5 +57,6 @@ graph import {
         explain,
     }
     ui.client ++> pages.index { ApiResult, call_api, clear_session, money }
+    ui.client ++> pages.tickets { ApiResult, call_api, clear_session, explain, money }
     ui.client ++> pages.events { ApiResult, call_api, clear_session, explain, money }
 }

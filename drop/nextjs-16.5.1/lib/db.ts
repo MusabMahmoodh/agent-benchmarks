@@ -5,13 +5,17 @@ import os from "node:os";
 type G = typeof globalThis & { __dropPool?: Pool; __dropAdmin?: string; __dropPayUrl?: string };
 const g = globalThis as G;
 
+export const pgConfig = () => ({
+  host: process.env.PGHOST || "/work/pg/run",
+  port: +(process.env.PGPORT || 5433),
+  database: process.env.PGDATABASE || "drop",
+  user: process.env.PGUSER || os.userInfo().username,
+});
+
 export function pool(): Pool {
   if (!g.__dropPool) {
     const p = new Pool({
-      host: process.env.PGHOST || "/work/pg/run",
-      port: +(process.env.PGPORT || 5433),
-      database: process.env.PGDATABASE || "drop",
-      user: process.env.PGUSER || os.userInfo().username,
+      ...pgConfig(),
       max: +(process.env.PG_POOL || 20),
       connectionTimeoutMillis: 8000,
       idleTimeoutMillis: 60000,

@@ -26,7 +26,21 @@ glob token: str = "",
      hist_open: bool = False,
      hist_pick: int = -1,
      hist_top: int = 0,
-     hist_low: int = 0;
+     hist_low: int = 0,
+     online: bool = True,
+     loaded: bool = False,
+     gone: dict[str, bool] = {},
+     my_build: str = "dev",
+     new_build: str = "",
+     build_seen: float = 0.0,
+     last_input: float = 0.0,
+     last_ok: float = 0.0,
+     beat_at: float = 0.0,
+     beat_busy: bool = False,
+     fails: int = 0,
+     stream_at: float = 0.0,
+     save_due: bool = False,
+     want_pick: str = "";
 
 obj Point {
     has x: float,
@@ -62,7 +76,9 @@ obj Op {
         path: str,
         body: dict[str, any] | None,
         sid: str,
-        done: Callable[[int, any], None],
+        kind: str,
+        mark: int = 0,
+        key: str = "",
         sent: bool = False;
 }
 
@@ -79,7 +95,7 @@ def add(parent: any, child: any) -> any;
 
 def say(message: str);
 
-def request(method: str, path: str, body: any, done: Callable[[int, any], None]);
+def request(method: str, path: str, body: any, done: Callable[[int, any], None], key: str = "");
 
 def reason(status: int, data: any, fallback: str) -> str;
 
@@ -133,9 +149,49 @@ def pick(sid: str);
 
 def new_id -> str;
 
-def enqueue(
-    method: str, path: str, body: dict[str, any] | None, sid: str, done: Callable[[int, any], None]
-);
+def enqueue(method: str, path: str, body: dict[str, any] | None, sid: str, kind: str, mark: int);
+
+def settle(op: Op, status: int, data: any);
+
+def away(status: int) -> bool;
+
+def queue_changed;
+
+def save_queue;
+
+def load_queue;
+
+def overlay_ops;
+
+def hold_on(sid: str, k: Hold);
+
+def show_status;
+
+def went_offline;
+
+def came_online;
+
+def beat;
+
+def tick;
+
+def saw_build(name: str);
+
+def reload_page;
+
+def save_view;
+
+def load_view;
+
+def status_bar(top: any);
+
+def export_png;
+
+def draw_png(pics: dict[str, any]);
+
+def draw_shape(g: any, sid: str, s: any, kind: str, pics: dict[str, any]);
+
+def draw_words(g: any, words: str, kind: str, left: float, top: float, wide: float, tall: float);
 
 def pump;
 
@@ -219,7 +275,34 @@ with entry {
     if token != "" {
         document.cookie = "canvas_token=" + token + "; path=/; max-age=31536000; SameSite=Strict";
     }
+    tag: any = document.querySelector("meta[name=\"build-id\"]");
+    if bool(tag) {
+        my_build = String(tag.getAttribute("content") or "dev");
+    }
     window.addEventListener("keydown", on_key);
+    for name in ["mousemove", "mousedown", "keydown", "wheel"] {
+        window.addEventListener(
+            name, lambda (e: any) { last_input = float(Date.now()); }, {"passive": True}
+        );
+    }
+    window.addEventListener(
+        "offline",
+        lambda (e: any) {
+            if ui.get("canvas") is not None {
+                went_offline();
+            }
+        },
+    );
+    window.addEventListener(
+        "online",
+        lambda (e: any) {
+            if ui.get("canvas") is not None {
+                beat();
+            }
+        },
+    );
+    window.addEventListener("pagehide", lambda (e: any) { save_queue(); });
+    setInterval(lambda { tick(); }, 1000);
     window.addEventListener(
         "resize",
         lambda (e: any) {

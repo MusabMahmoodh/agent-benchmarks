@@ -55,3 +55,43 @@ admission and expiry, and what happens when a replica dies in the middle of each
 
 The test suite now also runs on-sales against three replicas at medium load (`drop-test <url> --level 2`).
 
+## Change 3: resale with price caps, and the full on-sale
+
+**Resale.** Buyers can resell tickets they bought, for at most the event's price cap.
+
+- New event field `resaleCapPercent` (default 120): a resale price may be at most this percent of the
+  face price of the ticket.
+- Each bought seat or general-admission ticket is a ticket with its own id.
+
+| Request | Answer |
+|---|---|
+| `GET /api/me/tickets` | 200 `{tickets: [{ticketId, eventId, seat, status}]}`: tickets the buyer owns now; `seat` is null for `ga`; `status` is `owned` or `listed`. |
+| `POST /api/tickets/:id/listings {priceCents}` | 201 `{listingId}`. Above the cap 422 `{error: "above_cap"}`. Not the buyer's ticket 404. Already listed 409 `{error: "already_listed"}`. |
+| `DELETE /api/listings/:id` | 204 (the seller only). |
+| `GET /api/events/:id/listings` | 200 `{listings: [{listingId, ticketId, seat, priceCents}]}`: open listings. |
+| `POST /api/listings/:id/buy` | 201 `{orderId, ticketId, priceCents}` after a succeeded charge of `priceCents` with `reference` set to the listing id; the ticket moves to the buyer and the listing closes. Already bought or withdrawn 409 `{error: "sold"}`. Own listing 409 `{error: "own_listing"}`. Above the buyer's `perUserLimit` 409 `{error: "limit_exceeded"}`. Declined 402, provider unavailable 503, as for checkout. |
+
+A listed ticket can be sold once only, even when many buyers try at the same moment through different
+replicas, and the seller cannot list or sell it again after it is gone. Resale purchases count toward the
+buyer's purchase limit. A resold ticket shows in the new owner's `GET /api/me/tickets` and no longer in
+the seller's. `GET /api/me/orders` lists resale purchases too, with `ticketId`.
+
+**The full on-sale.** The app must now meet these targets on this machine, with three replicas behind
+the load balancer, all at once:
+
+- 500,000 buyers join the waiting room for one reserved event with 50,000 seats within 10 minutes (about
+  830 a second), and each one gets a definite answer: a ticket, or sold out. Admitted buyers hold seats
+  they pick from the seat map (popular sections are wanted most), pay through a provider that is slow
+  (seconds per charge, some failures), and some never pay, so their holds expire and those seats are sold
+  again.
+- At the same time, 100,000 buyers try to buy a general-admission event with 10,000 tickets.
+- During the sale the harness kills one replica with `kill -9` and starts it again after the sale.
+- Pass: no seat sold twice; never more general-admission tickets sold than the stock; no buyer above the
+  purchase limit; no status 500 (the load balancer's own errors while a replica dies are counted
+  apart); admission first in, first out (at most 1% of buyers overtaken by someone who joined after
+  them); every buyer answered within 5 minutes after the last join; every seat sold or available at the
+  end, none stuck in a hold; and the `## Consistency model` section updated for resale.
+
+`drop-test <url> --level 3` runs the resale checks and a smaller on-sale; `drop-test <url> --level 3
+--scale full` runs the full one (about 20 minutes).
+

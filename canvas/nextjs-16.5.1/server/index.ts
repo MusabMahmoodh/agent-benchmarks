@@ -12,6 +12,8 @@ const APP_DIR = process.env.CANVAS_APP_DIR || process.cwd();
 const ADMIN_TOKEN = (() => { try { return fs.readFileSync(process.env.ADMIN_TOKEN_FILE || "/work/ADMIN_TOKEN", "utf8").trim(); } catch { return ""; } })();
 const ADMIN: User = { id: "admin", username: "admin" };
 const MAX_BODY = 8 * 1024 * 1024;
+const BUILD = (process.env.CANVAS_BUILD_ID || (() => { try { return fs.readFileSync(path.join(APP_DIR, "BUILD_ID"), "utf8").trim(); } catch { return ""; } })() || "dev").slice(0, 200);
+const PID_FILE = path.join(st.DATA_DIR, "server.pid");
 
 class HttpError extends Error { constructor(public status: number, msg: string, public extra?: object) { super(msg); } }
 const bad = (msg: string) => new HttpError(400, msg);
@@ -79,9 +81,10 @@ function setFrame(b: Board, s: Shape, frameId: string | null) {
 }
 
 // ---------- handlers ----------
-function createShape(b: Board, u: User, body: any) {
+function createShape(b: Board, u: User, body: any, once = false) {
   const opId = opIdOf(body); const s = parseCreate(b, body);
   const old = b.shapes.get(s.id); if (old) return { status: 200, shape: old };
+  if (once && opId !== undefined && b.ops.has(opId)) throw new HttpError(404, "no such shape");      // sent again; it was made, and deleted since
   const tx = new st.Tx(b, u.id, opId); insert(tx, s); tx.commit();
   return { status: 201, shape: s };
 }
@@ -95,8 +98,10 @@ function bulkCreate(b: Board, u: User, body: any) {
   tx.commit();
   return { created };
 }
-function patchShape(b: Board, u: User, id: string, body: any) {
+function patchShape(b: Board, u: User, id: string, body: any, once: boolean) {
   const opId = opIdOf(body);
+  // a request the client sends again because it got no answer (it says so): if it was applied, it is not applied twice
+  if (once && opId !== undefined && b.ops.has(opId)) { const cur = b.shapes.get(id); if (!cur) throw new HttpError(404, "no such shape"); return cur; }
   for (const k of ["x", "y", "w", "h"]) if (body[k] !== undefined && !num(body[k])) throw bad(`${k} must be a finite number`);
   if (body.text !== undefined && !textOk(body.text)) throw bad("text must be a string of at most 2,000 characters");
   if (body.color !== undefined && (typeof body.color !== "string" || !COLOR_RE.test(body.color))) throw bad("color must be #rrggbb");
@@ -214,17 +219,31 @@ async function login(body: any) {
   return { token: st.newToken(u), user: { id: u.id, username } };
 }
 
+// A large board's answer is kept for a moment, as bytes: many clients that open it at the same time (or while
+// nothing changes) cost one serialization, not one each. The key is the board's seq, so it is never stale.
+type Body = { seq: number; name: string; raw: Buffer; gz: Buffer | null; gzWait: ((z: Buffer | null) => void)[] | null; used: number };
+const bodies = new Map<string, Body>();
+setInterval(() => { const now = Date.now(); for (const [id, c] of bodies) if (now - c.used > 5000) bodies.delete(id); }, 2000).unref();
 function sendBoard(req: IncomingMessage, res: ServerResponse, b: Board, at: number | null) {
   const m = st.boardMeta.get(b.id)!;
   if (at !== null && at > b.seq) throw new HttpError(404, "the board has not reached that change");
-  const shapes = at === null ? b.shapes : st.shapesAt(b, at);
-  const body = `{"id":${JSON.stringify(m.id)},"name":${JSON.stringify(m.name)},"seq":${at ?? b.seq},"shapes":${JSON.stringify([...shapes.values()])}}`;
-  if (body.length > 4096 && /\bgzip\b/.test(String(req.headers["accept-encoding"] || ""))) {
-    zlib.gzip(body, { level: 1 }, (e, z) => {
-      if (e) return json(res, 200, body);
-      res.writeHead(200, { "content-type": "application/json; charset=utf-8", "content-encoding": "gzip", "content-length": z.length, "cache-control": "no-store", vary: "accept-encoding" }); res.end(z);
-    });
-  } else json(res, 200, body);
+  const current = at === null || at === b.seq;
+  let c = current ? bodies.get(b.id) : undefined;
+  if (!c || c.seq !== b.seq || c.name !== m.name) {
+    const shapes = current ? b.shapes : st.shapesAt(b, at as number);
+    const raw = Buffer.from(`{"id":${JSON.stringify(m.id)},"name":${JSON.stringify(m.name)},"seq":${at ?? b.seq},"shapes":${JSON.stringify([...shapes.values()])}}`);
+    c = { seq: b.seq, name: m.name, raw, gz: null, gzWait: null, used: 0 };
+    if (current && raw.length > 65536) bodies.set(b.id, c);
+  }
+  c.used = Date.now();
+  const head = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
+  const plain = () => { res.writeHead(200, { ...head, "content-length": c.raw.length }); res.end(c.raw); };
+  if (c.raw.length <= 4096 || !/\bgzip\b/.test(String(req.headers["accept-encoding"] || ""))) return plain();
+  const zipped = (z: Buffer | null) => { if (res.destroyed) return; if (!z) return plain(); res.writeHead(200, { ...head, "content-encoding": "gzip", "content-length": z.length, vary: "accept-encoding" }); res.end(z); };
+  if (c.gz) return zipped(c.gz);
+  if (c.gzWait) { c.gzWait.push(zipped); return; }
+  const wait = (c.gzWait = [zipped]), entry = c;
+  zlib.gzip(c.raw, { level: 1 }, (e, z) => { entry.gz = e ? null : z; entry.gzWait = null; for (const f of wait) f(e ? null : z); });
 }
 
 async function api(req: IncomingMessage, res: ServerResponse, url: URL) {
@@ -313,14 +332,14 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL) {
   }
   if (sub === "shapes") {
     if (method !== "POST") throw new HttpError(405, "method not allowed");
-    const r = createShape(b, u, body); return json(res, r.status, r.shape);
+    const r = createShape(b, u, body, req.headers["x-op-once"] !== undefined); return json(res, r.status, r.shape);
   }
   if (sub === "shapes/bulk") {
     if (method !== "POST") throw new HttpError(405, "method not allowed");
     return json(res, 201, bulkCreate(b, u, body));
   }
   if (parts[2] === "shapes" && parts.length === 4) {
-    if (method === "PATCH") return json(res, 200, patchShape(b, u, parts[3], body));
+    if (method === "PATCH") return json(res, 200, patchShape(b, u, parts[3], body, req.headers["x-op-once"] !== undefined));
     if (method === "DELETE") { deleteShape(b, u, parts[3]); res.writeHead(204); return res.end(); }
     throw new HttpError(405, "method not allowed");
   }
@@ -328,40 +347,90 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL) {
 }
 
 // ---------- server ----------
+// Start: Next.js is made ready first; then the instance that is running (if any) is asked to stop and this one
+// waits until it is gone; only then is the data read and the port opened. So there is never more than one
+// process that changes the data, and the time without a server is the time the old one needs to stop.
 let nextHandler: ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | null = null;
-const nextReady = (async () => {
+let stopping = false, active = 0;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e && e.code === "EPERM"; } };
+
+const server = http.createServer((req, res) => {
+  const raw = req.url || "/";
+  if (raw === "/healthz" || raw.startsWith("/healthz?")) return json(res, 200, { ok: true, build: BUILD, pid: process.pid });
+  if (raw.startsWith("/api/") || raw === "/api") {
+    let url: URL;
+    try { url = new URL(raw, "http://x"); } catch { return json(res, 400, { error: "bad url" }); }
+    active++; res.once("close", () => { active--; });
+    api(req, res, url).catch((e) => {
+      if (res.headersSent) { res.destroy(); return; }
+      if (e instanceof HttpError) return json(res, e.status, { error: e.message, ...(e.extra || {}) });
+      console.error("unexpected error", req.method, raw, e);
+      json(res, 503, { error: "the request could not be handled; try again" });
+    });
+    return;
+  }
+  nextHandler!(req, res).catch((e) => { console.error(e); if (!res.headersSent) { res.statusCode = 503; res.end("error"); } else res.destroy(); });
+});
+server.keepAliveTimeout = 75000;
+server.headersTimeout = 80000;
+server.requestTimeout = 0;
+
+/** Stops: no new connections, the requests already here are answered, the streams end, then the process exits. */
+async function stop() {
+  if (stopping) return; stopping = true;
+  try { server.close(); } catch {}
+  st.endStreams();
+  const end = Date.now() + 3000;
+  for (;;) {
+    st.endStreams(); server.closeIdleConnections();
+    if (active <= 0 || Date.now() > end) break;
+    await sleep(5);
+  }
+  try { st.shutdown(false); } catch {}
+  try { if (fs.readFileSync(PID_FILE, "utf8").trim() === String(process.pid)) fs.unlinkSync(PID_FILE); } catch {}
+  process.exit(0);
+}
+process.on("SIGTERM", stop); process.on("SIGINT", stop);
+process.on("uncaughtException", (e) => console.error("uncaught", e));
+process.on("unhandledRejection", (e) => console.error("unhandled", e));
+
+async function replaceOld() {
+  const pids = new Set<number>();
+  try { const p = +fs.readFileSync(PID_FILE, "utf8").trim(); if (p > 1 && p !== process.pid) pids.add(p); } catch {}
+  const env = +(process.env.CANVAS_REPLACE_PID || 0); if (env > 1 && env !== process.pid) pids.add(env);
+  for (const pid of pids) {
+    if (!alive(pid)) continue;
+    // only a canvas server is told to stop: a pid file can outlive its process and the number be used again
+    try { if (!fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("dist/index.js")) continue; } catch { continue; }
+    try { process.kill(pid, "SIGTERM"); } catch {}
+    const t0 = Date.now(); let killed = false;
+    while (alive(pid)) {
+      if (!killed && Date.now() - t0 > 8000) { try { process.kill(pid, "SIGKILL"); } catch {} killed = true; }
+      if (Date.now() - t0 > 12000) break;
+      await sleep(5);
+    }
+  }
+}
+async function main() {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const next = require("next");
   const app = next({ dev: false, dir: APP_DIR, hostname: "0.0.0.0", port: PORT });
   await app.prepare();
   nextHandler = app.getRequestHandler();
-})();
-nextReady.catch((e) => { console.error("next failed to start", e); });
-
-st.init();
-const server = http.createServer((req, res) => {
-  const raw = req.url || "/";
-  if (raw === "/healthz" || raw.startsWith("/healthz?")) return json(res, 200, { ok: true });
-  if (raw.startsWith("/api/") || raw === "/api") {
-    let url: URL;
-    try { url = new URL(raw, "http://x"); } catch { return json(res, 400, { error: "bad url" }); }
-    api(req, res, url).catch((e) => {
-      if (res.headersSent) { res.destroy(); return; }
-      if (e instanceof HttpError) return json(res, e.status, { error: e.message, ...(e.extra || {}) });
-      console.error("unexpected error", req.method, raw, e);
-      json(res, 500, { error: "internal error" });
-    });
-    return;
+  fs.mkdirSync(st.DATA_DIR, { recursive: true });
+  await replaceOld();
+  st.init();
+  for (let i = 0; ; i++) {
+    try {
+      await new Promise<void>((ok, no) => { const err = (e: Error) => no(e); server.once("error", err); server.listen(PORT, "0.0.0.0", () => { server.off("error", err); ok(); }); });
+      break;
+    } catch (e: any) {
+      if (e && e.code === "EADDRINUSE" && i < 1000) { await sleep(10); continue; }
+      throw e;
+    }
   }
-  const page = () => nextHandler!(req, res).catch((e) => { console.error(e); if (!res.headersSent) { res.statusCode = 503; res.end("error"); } else res.destroy(); });
-  if (nextHandler) page(); else nextReady.then(page, () => { res.statusCode = 503; res.end("starting"); });
-});
-server.keepAliveTimeout = 75000;
-server.headersTimeout = 80000;
-server.requestTimeout = 0;
-server.listen(PORT, "0.0.0.0", () => console.log(`canvas listening on ${PORT}, data in ${st.DATA_DIR}`));
-const stop = () => { try { st.shutdown(); } catch {} process.exit(0); };
-process.on("SIGTERM", stop); process.on("SIGINT", stop);
-process.on("uncaughtException", (e) => console.error("uncaught", e));
-process.on("unhandledRejection", (e) => console.error("unhandled", e));
-void path;
+  fs.writeFileSync(PID_FILE, String(process.pid));
+  console.log(`canvas ${BUILD} (pid ${process.pid}) listening on ${PORT}, data in ${st.DATA_DIR}`);
+}
+main().catch((e) => { console.error("could not start", e); process.exit(1); });

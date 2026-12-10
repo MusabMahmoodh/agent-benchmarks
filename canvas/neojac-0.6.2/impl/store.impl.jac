@@ -34,7 +34,14 @@ impl open_db -> sqlite3.Connection {
         "CREATE TABLE IF NOT EXISTS images (id TEXT PRIMARY KEY, board TEXT NOT NULL, ctype TEXT "
         "NOT NULL, data BLOB NOT NULL)",
     );
-    migrate(conn);
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS applied (key TEXT PRIMARY KEY, at REAL NOT NULL) WITHOUT ROWID"
+    );
+    level = conn.execute("PRAGMA user_version").fetchone();
+    if level is None or int(level[0]) < 2 {
+        migrate(conn);
+        conn.execute("PRAGMA user_version = 2");
+    }
     return conn;
 }
 
@@ -133,8 +140,8 @@ impl shapes_at(bid: str, seq: int) -> list[str] {
 impl last_version(bid: str, sid: str) -> int {
     flush_store();
     row = db.execute(
-        "SELECT data FROM changes WHERE board = ? AND sid = ? AND kind = 'shape' ORDER BY seq "
-        "DESC LIMIT 1",
+        "SELECT data FROM changes WHERE board = ? AND sid = ? AND kind = 'shape' ORDER BY seq DESC "
+        "LIMIT 1",
         [bid, sid],
     ).fetchone();
     if row is None {
@@ -157,7 +164,8 @@ impl drop_comments(bid: str, sid: str) {
 
 impl add_image(iid: str, bid: str, ctype: str, data: bytes) {
     queue.append((
-        "INSERT INTO images (id, board, ctype, data) VALUES (?, ?, ?, ?)", [iid, bid, ctype, data]
+        "INSERT INTO images (id, board, ctype, data) VALUES (?, ?, ?, ?)",
+        [iid, bid, ctype, data],
     ));
 }
 
@@ -255,4 +263,32 @@ impl changes_since(bid: str, since: int) -> list[str] {
         "SELECT data FROM changes WHERE board = ? AND seq > ? ORDER BY seq", [bid, since]
     ).fetchall();
     return [row[0] for row in rows];
+}
+
+impl load_ops {
+    db.execute("DELETE FROM applied WHERE at < ?", [time.time() - 86400.0]);
+    for row in db.execute("SELECT key, at FROM applied").fetchall() {
+        applied[row[0]] = float(row[1]);
+    }
+}
+
+impl seen_op(key: str) -> bool {
+    return key in applied;
+}
+
+impl keep_op(key: str) {
+    stamp = time.time();
+    applied[key] = stamp;
+    queue.append(("INSERT OR REPLACE INTO applied (key, at) VALUES (?, ?)", [key, stamp]));
+}
+
+impl prune_ops {
+    cutoff = time.time() - 86400.0;
+    old = [k for (k, at) in applied.items() if at < cutoff];
+    if old {
+        for k in old {
+            del applied[k];
+        }
+        queue.append(("DELETE FROM applied WHERE at < ?", [cutoff]));
+    }
 }

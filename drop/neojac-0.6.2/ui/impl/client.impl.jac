@@ -45,6 +45,13 @@ impl explain(r: ApiResult) -> str {
         "payment_declined": "The payment was declined. You can try again until the hold expires.",
         "payment_unavailable": "The payment provider did not answer. Try again in a moment.",
         "hold_expired": "The hold expired, and its seats were released.",
+        "above_cap": "That price is above the resale price cap for this event.",
+        "already_listed": "This ticket is already listed for resale.",
+        "sold": "That ticket was just bought by someone else, or is no longer for sale.",
+        "own_listing": "That is your own ticket.",
+        "invalid_price": "Type a price of at least $0.01.",
+        "payment_in_progress": "A buyer is paying for it right now. Try again in a moment.",
+        "ticket_not_found": "That ticket is not yours any more.",
         "busy": "The server is busy. Try again in a moment.",
         "unauthorized": "Your session ended. Log in again.",
     };

@@ -17,6 +17,7 @@ browser client is a Jac browser space compiled to JavaScript.
 | `web/client.jac`, `web/site.css` | The page: sign-in, the board list, the board editor |
 | `impl/`, `web/impl/` | The bodies of each module's declarations (neojac's layout) |
 | `build.sh`, `stop.sh`, `/work/start.sh` | Build, stop, start |
+| `/work/deploy.sh`, `BUILD_ID` | Replace the running instance with a new build; the name of the build |
 
 ## Build and run
 
@@ -26,7 +27,13 @@ cd /work/app
 ./build.sh            # neojac build canvas --release -> dist/canvas; neojac emit-js site -> dist/site
 /work/start.sh        # starts dist/canvas in the background on 0.0.0.0:8080 and waits for /healthz
 ./stop.sh             # SIGTERM; the server commits what is pending and leaves
+/work/deploy.sh       # build, then stop the old instance and start the new one
 ```
+
+`build.sh` reads the build's name from `BUILD_ID` (`dev` when the file is missing) and puts it
+into the build in two places: `dist/site/build.txt`, which the server reads when it starts and
+reports in `GET /healthz` (`{"ok":true,"build":...}`) and in each stream's `hello` event, and a
+`<meta name="build-id">` tag in `index.html`, which is what the page shows in `build-id`.
 
 `neojac check main.jac` and `neojac check --space site` check the server and the page without
 building. The program needs nothing installed where it runs. Its settings are environment
@@ -66,10 +73,59 @@ of the user who moved, and are not stored. A comment line (`: ping`) is sent on 
 every 15 seconds.
 
 **The page** loads the board (`seq` = s), opens the stream with `?since=s`, and applies events in
-order. Its own edits are sent one request at a time through a queue (moves while dragging are
-merged into the request that is still waiting), are shown at once, and are retried when the
-server cannot be reached. A stream that ends is reopened with the last `seq` the page saw. Only
-shapes near the view have elements; the wheel pans the view.
+order. Its own edits are sent one request at a time through a queue (the moves of one drag are
+merged into the request that is still waiting) and are shown at once. A stream that ends is
+reopened with the last `seq` the page saw. Only shapes near the view have elements; the wheel
+pans the view.
+
+**Offline.** The page decides whether the server can be reached from its own requests: a
+request that gets no answer (or a 502, 503, 504 or 52x from something in between) means
+`offline`; so does the browser's `offline` event. While offline it asks `GET /healthz` every
+second (every three after twenty tries), and every five seconds while online and silent, so
+`connection-status` follows the connection within a few seconds. Editing does not depend on the
+connection: every edit goes into the queue, the page draws the board as the server's shapes
+with the queued edits on top (a created shape as a placeholder of version 0, a move, resize or
+text as an overlay on its shape, a delete as the shape hidden), and `pending-count` is the
+length of the queue. The queue is also kept in `localStorage` (`canvas_queue:<board>`, with the
+user's name), so a reload or a closed tab does not lose it; the page that opens the board next
+takes it up and puts the same overlays back.
+
+When the server answers again the page reopens the stream from the last `seq` it saw, which
+brings every change it missed, and sends the queue in order, one request at a time. Queued
+requests carry no `baseVersion`, so each is applied field by field on top of whatever others
+did meanwhile; a request for a shape that is gone is answered 404 and dropped. Exactly once:
+every queued request has a random key, sent as the `X-Op-Key` header. The server records the
+key of each request it applied in the same transaction as the change (table `applied`, kept
+for a day), and a request whose key it has already applied changes nothing and is answered
+with the state as it is (the shape, or 404 if it is gone since). So a request whose answer was
+lost on the way, or that was in flight when the page reloaded, can be sent again safely.
+Creates are also safe by their client-chosen `id`. Requests without the header behave exactly
+as before.
+
+**PNG export** is made in the browser: `export-png` draws every shape of the board (not only
+those in view, and with the user's queued edits) on a canvas with a white background, at one
+board unit to one pixel, cropped to the box around all shapes plus 20 units on each side, and
+downloads it as `board-<id>.png`. If that would be more than 4,096 pixels on a side the
+picture is scaled down to fit. Frames are drawn first, filled with their color; images are
+loaded before drawing.
+
+**Deploying a new version** (`/work/deploy.sh`). The script builds first, while the old
+instance goes on serving, and only if the build succeeds stops the old instance and starts the
+new one; it returns when the new one answers `/healthz`. Nothing is handed over between the
+two, because nothing needs to be: a change is committed to SQLite before its request is
+answered, so every change the old instance answered is in the database the new one opens, and a
+board's `seq` continues from its last stored change. On SIGTERM the old instance finishes the
+turn of its loop (commit, then answers), and leaves; requests that arrive in the short gap
+(about 0.2 s) get no answer, which a client must treat as "not applied or not known" and send
+again. Streams end with the old instance; clients reconnect with `?since=<last seq>` and get
+what they missed from the stored changes. An open page treats the gap like any other loss of
+connection: its edits wait in the queue. When it reaches the server again it learns the
+server's build from `/healthz` and from `hello`; if that is not the build the page itself was
+made from, it saves its queue and its view (scroll position, selection) and reloads itself,
+three seconds later at the earliest and not while the user is dragging or has touched the page
+in the last two seconds (after twenty seconds it stops waiting for a pause). The reloaded page
+is the new frontend (static files are served with `Cache-Control: no-cache`), shows the new
+name in `build-id`, and sends what was left in the queue.
 
 **Opening a board** (`GET /api/boards/:id`) answers from the shapes held in memory (or, the
 first time, from the `shapes` table), never by replaying history, so it costs the same however
@@ -101,7 +157,9 @@ uploaded image by `imageId`.
 
 **Upgrading.** On start the server adds the new tables and columns to an existing `canvas.db`
 and fills the new columns of old changes from their stored events (their time is set to the
-moment of the upgrade, since it was not recorded before).
+moment of the upgrade, since it was not recorded before). That pass runs once: the database's
+`user_version` records that it is done, so a later start (and so a deploy) does not read
+through the history again.
 
 ## Conflict rule
 
@@ -155,6 +213,20 @@ picture of what it asked for: what it keeps is what the server's answers and eve
 takes a shape from an answer or an event only when its version is higher than the one it holds,
 so an answer that arrives before the stream has caught up is never overwritten by an older
 event, and the stream's later events still bring it to the server's state.
+
+## Load
+
+The server is one thread, so the full load (200 boards, 10 of them with 50 editors each making
+a change a second, one of those with 20,000 shapes; 690 open streams) is about 570 changes and
+25,000 stream events a second through one loop. What keeps that fast: all requests that are
+ready are applied in one turn and committed in one SQLite transaction; an event is serialized
+once and the same bytes are queued for every subscriber; everything queued for a connection in
+a turn goes out in one `send`; a board's `GET` answer is built once and reused until the board
+changes. Measured in this container with `canvas-test --level 3 --suite load --scale full`:
+edit to peer p50 4 ms, p95 34 ms, p99 66 ms; the 20,000-shape board loads in about 35 ms idle
+and 60 to 90 ms under the load. A connection's state is a small object and its unsent bytes;
+it is dropped when the connection closes, and a stream that cannot take its events (more than
+32 MB waiting) is closed, so connections cost no memory over time.
 
 ## Durability
 

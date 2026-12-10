@@ -8,8 +8,8 @@
 import crypto from "node:crypto";
 import { q, paymentUrl } from "./db";
 
-export type Order = { orderId: string; eventId: number; seatNos: number[]; quantity: number; amountCents: number; createdAt: string };
-export const ORDER_SQL = "SELECT id, event_id, seats, quantity, amount_cents, created_at FROM orders";
+export type Order = { orderId: string; eventId: number; seatNos: number[]; quantity: number; amountCents: number; createdAt: string; ticketId: string | null };
+export const ORDER_SQL = "SELECT id, event_id, seats, quantity, amount_cents, created_at, ticket_id FROM orders";
 export type PayResult = { status: 201; order: Order } | { status: 402 } | { status: 503 } | { status: 410 };
 
 const LEASE_S = 20;
@@ -21,8 +21,8 @@ const g = globalThis as G;
 const flights = (g.__dropFlights ||= new Map());
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export const toOrder = (r: { id: string; event_id: number; seats: number[]; quantity: number | null; amount_cents: number; created_at: Date }): Order =>
-  ({ orderId: r.id, eventId: r.event_id, seatNos: r.seats, quantity: r.quantity ?? r.seats.length, amountCents: r.amount_cents, createdAt: new Date(r.created_at).toISOString() });
+export const toOrder = (r: { id: string; event_id: number; seats: number[]; quantity: number | null; amount_cents: number; created_at: Date; ticket_id?: string | null }): Order =>
+  ({ orderId: r.id, eventId: r.event_id, seatNos: r.seats, quantity: r.quantity ?? r.seats.length, amountCents: r.amount_cents, createdAt: new Date(r.created_at).toISOString(), ticketId: r.ticket_id ?? null });
 
 export async function orderForHold(holdId: string): Promise<Order | null> {
   const r = await q(ORDER_SQL + " WHERE hold_id = $1", [holdId]);

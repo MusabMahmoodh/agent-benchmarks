@@ -6,7 +6,8 @@ import time;
 glob data_dir: str = os.environ.get("CANVAS_DATA", "data"),
      db: sqlite3.Connection = open_db(),
      queue: list[tuple[str, list[any]]] = [],
-     shape_ops: dict[str, tuple[str, str, int, str]] = {};
+     shape_ops: dict[str, tuple[str, str, int, str]] = {},
+     applied: dict[str, float] = {};
 
 def open_db -> sqlite3.Connection;
 
@@ -53,3 +54,11 @@ def list_boards(owner: str) -> list[tuple[str, str]];
 def load_board(bid: str) -> Board | None;
 
 def changes_since(bid: str, since: int) -> list[str];
+
+def load_ops;
+
+def seen_op(key: str) -> bool;
+
+def keep_op(key: str);
+
+def prune_ops;

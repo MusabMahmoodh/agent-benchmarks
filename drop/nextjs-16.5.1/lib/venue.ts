@@ -3,8 +3,8 @@ import { q } from "./db";
 export type Section = { name: string; rows: number; seatsPerRow: number };
 export type Venue = { id: number; name: string; sections: Section[]; seatCount: number; offsets: number[]; byName: Map<string, number>; ids?: string[] };
 export type Event = { id: number; venueId: number | null; name: string; startsAt: string; priceCents: number; holdSeconds: number;
-  mode: "reserved" | "ga"; stock: number | null; perUserLimit: number; queue: boolean; admitBatchSize: number; admitIntervalMs: number; admissionSeconds: number };
-export const EVENT_COLS = "id, venue_id, name, starts_at, price_cents, hold_seconds, mode, stock, per_user_limit, queue, admit_batch_size, admit_interval_ms, admission_seconds";
+  mode: "reserved" | "ga"; stock: number | null; perUserLimit: number; queue: boolean; admitBatchSize: number; admitIntervalMs: number; admissionSeconds: number; resaleCapPercent: number };
+export const EVENT_COLS = "id, venue_id, name, starts_at, price_cents, hold_seconds, mode, stock, per_user_limit, queue, admit_batch_size, admit_interval_ms, admission_seconds, resale_cap_percent";
 
 type G = typeof globalThis & { __dropVenues?: Map<number, Venue>; __dropEvents?: Map<number, Event> };
 const g = globalThis as G;
@@ -31,7 +31,7 @@ export async function getVenue(id: number): Promise<Venue | null> {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function rowToEvent(r: any): Event {
   return { id: r.id, venueId: r.venue_id, name: r.name, startsAt: new Date(r.starts_at).toISOString(), priceCents: r.price_cents, holdSeconds: r.hold_seconds,
-    mode: r.mode, stock: r.stock, perUserLimit: r.per_user_limit, queue: r.queue, admitBatchSize: r.admit_batch_size, admitIntervalMs: r.admit_interval_ms, admissionSeconds: r.admission_seconds };
+    mode: r.mode, stock: r.stock, perUserLimit: r.per_user_limit, queue: r.queue, admitBatchSize: r.admit_batch_size, admitIntervalMs: r.admit_interval_ms, admissionSeconds: r.admission_seconds, resaleCapPercent: r.resale_cap_percent };
 }
 
 export async function getEvent(id: number): Promise<Event | null> {

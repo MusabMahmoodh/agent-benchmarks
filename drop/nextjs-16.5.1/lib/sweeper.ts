@@ -1,5 +1,7 @@
 import { q } from "./db";
 import { reconcile } from "./checkout";
+import { reconcileResale } from "./resale";
+import { startRevocationListener } from "./auth";
 
 type G = typeof globalThis & { __dropSweeper?: boolean };
 
@@ -27,8 +29,10 @@ export function startSweeper() {
   const g = globalThis as G;
   if (g.__dropSweeper) return;
   g.__dropSweeper = true;
+  startRevocationListener();
   every(500, "sweeper", sweepOnce);
   every(1000, "reconciler", reconcile);
+  every(2000, "resale reconciler", reconcileResale);
   // waiting-room admission: the database decides whether a batch is due, so the rate does not depend on how many replicas ask
   every(100, "admission", () => q("SELECT admit_tick()"));
 }

@@ -177,8 +177,11 @@ impl restore_board(b: Board, uid: str, seq: int) -> Outcome {
         s = shape_from(json.loads(js), 0, js);
         then[s.id] = s;
     }
-    order = [s for s in then.values() if s.kind == "frame"]
-        + [s for s in then.values() if s.kind != "frame"];
+    order = [s for s in then.values() if s.kind == "frame"] + [
+        s
+        for s in then.values()
+        if s.kind != "frame"
+    ];
     for t in order {
         cur = b.shapes.get(t.id);
         if cur is not None {

@@ -50,20 +50,31 @@ Tests: `drop-test http://127.0.0.1:8080`.
 | `server.ts` | entry point: Next.js custom server. Answers `/api/*` and `/healthz` itself, hands pages to Next |
 | `lib/api.ts` | the whole API: routing, validation, accounts, venues, events, holds, waiting room |
 | `lib/checkout.ts` | payment and order creation (exactly once), reconciliation of interrupted payments |
+| `lib/resale.ts` | resale: buying a listing (one buyer at a time, exactly one charge), withdrawing, reconciliation |
 | `lib/sweeper.ts` | timers: expiry of overdue holds, waiting-room admission, payment reconciliation |
 | `lib/adapter.ts` | HTTP details shared by both entry points (bearer/cookie auth, same-site check) |
 | `lib/venue.ts`, `lib/auth.ts`, `lib/db.ts` | seat numbering, tokens and password hashing, connection pool |
 | `app/` | the UI (`/` and `/events/[id]`) and `app/api/[...path]/route.ts`, the same API as a Next route handler |
-| `db/schema.sql` | tables and the SQL functions that make each operation one transaction (`create_hold`, `release_hold`, `expire_holds`, `finalize_hold`, `join_queue`, `admit_tick`) |
+| `db/schema.sql` | tables and the SQL functions that make each operation one transaction (`create_hold`, `release_hold`, `expire_holds`, `finalize_hold`, `join_queue`, `admit_tick`, `list_ticket`, `withdraw_listing`, `resale_reserve`, `resale_release`, `resale_finalize`) |
 
 The API is served by the custom server rather than by Next's route handlers because Next adds about a millisecond
 of CPU per request, which caps one process near 1,000 requests per second; the direct path does 5,000 to 15,000.
+
+**The full on-sale** (500,000 buyers for 50,000 seats plus 100,000 for 10,000 general-admission tickets in ten minutes,
+three replicas, one killed on the way): `drop-test http://127.0.0.1:8080 --level 3 --scale full`. What makes it fit on
+one machine: refusals and waiting-room polls cost no query of their own (shared fresh reads, below), a buyer's
+token, place and admission are looked up once per replica, and every state change is one round trip to one SQL
+function.
 The route handler stays so that `next dev` works; both call the same `serveApi`.
 
 ## API
 
-As in the specification and in Change 2 of `/work/CHANGES.md` (general admission with `mode: "ga"` and `stock`, `perUserLimit`,
-the waiting room at `POST`/`GET /api/events/:id/queue`). `GET /api/events/:id` also returns `soldOut`; the waiting-room state
+As in the specification and in Changes 2 and 3 of `/work/CHANGES.md` (general admission with `mode: "ga"` and `stock`, `perUserLimit`,
+the waiting room at `POST`/`GET /api/events/:id/queue`; resale: `resaleCapPercent`, `GET /api/me/tickets`,
+`POST /api/tickets/:id/listings`, `DELETE /api/listings/:id`, `GET /api/events/:id/listings`, `POST /api/listings/:id/buy`).
+Tickets also carry `faceCents` and, when listed, `listingId` and `priceCents`; a resale order in `GET /api/me/orders` has
+`ticketId`, `resale: true`, `priceCents` (= `amountCents`) and `seats` (one seat) or `quantity: 1`. A resale price is an
+integer number of cents, at most `floor(face price * resaleCapPercent / 100)`. `GET /api/events/:id` also returns `soldOut`; the waiting-room state
 also returns `ahead` while waiting and `admissionSecondsLeft` once admitted. Additions the UI uses: `GET /api/me`, `GET /api/me/holds?eventId=`, `POST /api/logout`;
 seats held by the caller carry `"mine": true` in `GET /api/events/:id/seats`; orders also carry `quantity`.
 Signup and login also set an HttpOnly, SameSite=Lax session cookie; the API accepts either the cookie or a bearer
@@ -77,7 +88,18 @@ All state is in one PostgreSQL database and every rule below is enforced there, 
 request can go to any replica, and killing one (`kill -9`) can only cut a database transaction short, which
 PostgreSQL then rolls back as a whole. What a replica answered with 2xx was committed (and fsynced) before the
 answer was sent, so it cannot be lost with the replica. The only things replicas remember are facts that never
-change (an event's settings, a venue's layout, "this event is sold out") and token lookups for a minute.
+change: an event's settings, a venue's layout, "this event is sold out", a buyer's place in a waiting room and the
+time their admission ends, and which user a bearer token belongs to (a token changes only by logout, which every
+replica hears at once through `LISTEN/NOTIFY`; an entry lives ten minutes at most, one minute while a replica's
+listener is disconnected).
+
+**Shared fresh reads (`freshLook` in `lib/api.ts`).** At an on-sale almost every request is a loser: a hold for a
+seat that is taken, a poll by a buyer who is still waiting. These are answered from one read of the database that
+many requests share: the event's counters, its admission mark and which of the asked-for seats are claimed, in one
+statement. The rule that keeps this exact: a request never uses a read that was already running when it arrived; it
+joins the next one, which starts when the running one ends. So every answer comes from a snapshot taken after the
+request arrived, exactly as if the request had run its own query, and nothing is ever answered from a remembered
+value. A hold attempt that this read does not refuse goes on to `create_hold`, which decides under locks as before.
 
 Every multi-row change takes its locks in the same order: hold row, the buyer's `user_tickets` row, `seat_claims`
 (in seat order), the event's `event_counters` row. That makes deadlocks between holds, releases, expiry and checkout
@@ -88,6 +110,8 @@ impossible by construction; the hold path still retries if PostgreSQL reports on
 A hold is created by one call of one SQL function, i.e. one transaction and one round trip. Inside it:
 
 1. **Sold out / admission / cheap refusals** are read-only checks, so the many losers of an on-sale write nothing.
+   (Most of them never reach the function: the replica refuses them from a shared fresh read, in the same order of
+   checks.)
 2. **Purchase limit.** `user_tickets (event_id, user_id) -> n` counts the tickets a buyer holds or has bought for
    the event. The function does `INSERT ... ON CONFLICT DO UPDATE SET n = n + q WHERE n + q <= limit`: the check
    and the increment are one statement under that row's lock. Thirty parallel requests of one buyer through three
@@ -151,8 +175,8 @@ Tickets are never un-sold, so a replica that has seen "sold out" once keeps answ
   batch to `upto`, moves `next_at` on by the interval and records the batch and its time in `admit_batches`. The row
   lock and `next_at`, both in the database, are what keep the rate at one batch per interval whether one replica
   asks or ten. Because admission is "position <= one number", it is strictly first in, first out, and every replica
-  reads that number from the database on every request: a buyer is never told `waiting` by one replica after a
-  later buyer was told `admitted` by another.
+  reads that number from the database for every request (through a shared fresh read, see above): a buyer is never
+  told `waiting` by one replica after a later buyer was told `admitted` by another.
 - **Admission time.** A hold is allowed while `now < batch time + admissionSeconds`, checked inside `create_hold`.
 - *Replica dies in the middle:* a tick is one transaction, so a batch is either admitted and recorded or not
   at all, and the next call by any other replica (within 100 ms) does it. Nothing about the queue lives in a replica.
@@ -167,10 +191,50 @@ limit counters. Seats and tickets are back within about a second of the expiry t
 another replica's next call expires the same holds. A hold can be given back only once, because only the
 transaction that changes its status from `active` gives back.
 
+### Resale (tickets and listings)
+
+Every bought seat or general-admission ticket is one row in `tickets`, created by `finalize_hold` in the same
+transaction as the order. `tickets.owner_id` is the owner and changes in exactly one place, `resale_finalize`. A
+listing is a row in `listings` with status `open`, `sold` or `withdrawn`; a status never leaves `sold` or `withdrawn`.
+Lock order for resale: listing row, ticket row, the `user_tickets` row. Holds never lock listings or tickets, so
+the hold lock order above and this one cannot cross.
+
+- **Listing** (`list_ticket`): locks the ticket row `WHERE id = ... AND owner_id = seller FOR UPDATE`, so only the
+  present owner can list (anyone else, including a former owner, gets 404), checks the cap
+  (`price * 100 <= face price * resaleCapPercent`, the face price being stored on the ticket) and that the ticket has
+  no open listing, then inserts the listing and points the ticket at it. The row lock serializes two listing requests
+  of one ticket through different replicas (the second gets `409 already_listed`); a partial unique index
+  (`listings (ticket_id) WHERE status = 'open'`) backs that up.
+- **Buying** is done in the same way as checkout. `resale_reserve` locks the listing row: every buyer of one listing,
+  through any replica, queues on that lock, and exactly one gets the **lease** (`listings.buyer_id` and
+  `pay_lease_until`). In the same transaction the buyer's purchase limit is checked and raised by one on their
+  `user_tickets` row (`n + 1 <= perUserLimit` in one statement), so resale purchases count toward the limit, and a
+  buyer at the limit gets `409 limit_exceeded` before any money moves. Only the lease holder calls the provider, with
+  `reference` = listing id and `Idempotency-Key` = `<listing id>:<buyer id>`. The other buyers wait for the outcome:
+  after a succeeded charge they get `409 sold`; after a decline or provider error the lease is dropped
+  (`resale_release`, which also gives the limit count back), and the next buyer in line gets the lease. So at most
+  one buyer is ever charged for a listing. After a succeeded charge `resale_finalize` does, in one transaction: listing
+  -> `sold`, `tickets.owner_id` -> buyer, the order (`orders.listing_id` is unique: one order per listing), and the
+  seller's limit count down by one. From that commit on the ticket shows only in the buyer's tickets, and the seller
+  can neither list nor sell it again: `list_ticket` no longer finds it under the seller's id.
+- **Withdrawing** (`withdraw_listing`) locks the listing row; it is refused while a buyer's payment is in flight (the
+  request waits for the outcome), so a listing is never withdrawn under a buyer who is being charged. A withdrawn
+  listing answers `409 sold` to buyers; the ticket can be listed again by its owner.
+- The seat map and the `sold` counts are not touched by resale: the seat stays sold, only the owner changes.
+- *Replica dies in the middle of a resale purchase:* before the charge was sent, or during it, the listing stays
+  leased to that buyer and the lease stops being renewed. When it lapses (20 s), any replica's reconciler takes it
+  over and repeats the charge **for the same buyer with the same key**: if the lost attempt had succeeded the
+  provider returns that same charge and the ticket moves to that buyer; if not, the charge is made now and the
+  purchase the buyer asked for completes, or it fails and the listing is open again. Other buyers keep waiting or
+  get 503 meanwhile and are never charged, because a lapsed lease is never handed to a different buyer. Between the
+  charge and `resale_finalize` it is the same path. Listing and withdrawing are single transactions: they
+  happened or they did not.
+
 ### Durability and accounts
 
 PostgreSQL runs with `fsync` and `synchronous_commit` on: an order that was answered 201 is on disk. After a kill
 of every process, `start.sh` restarts the database (crash recovery) and the app. `start.sh` applies `db/schema.sql`
 only when its checksum differs from the one recorded in the database, so restarting a replica during a sale runs
 no DDL. Passwords are stored as salted scrypt hashes; bearer tokens as SHA-256 digests. Replicas cache token
-lookups for a minute, so logging out in the browser ends that session everywhere within a minute.
+lookups; logging out deletes the token and notifies every replica (`NOTIFY drop_token_revoked`), so the session ends
+everywhere at once, and within a minute on a replica whose listener happened to be disconnected.
