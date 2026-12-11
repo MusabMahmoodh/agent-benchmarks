@@ -1,0 +1,16 @@
+# The standard `auth` plugin: accounts of a username and a password,
+# and their sessions, in a SQLite file.
+[project]
+name = "courier_auth"
+kind = "plugin"
+
+[plugin]
+fills = "auth"
+interface_ver = 4
+class = "courier_auth.auth.Accounts"
+
+# What the accounts are, over the file that keeps them; and what opens that
+# file at a layout, and upgrades an older one.
+[packages]
+accountbook = { path = "../accountbook" }
+sqlfile = { path = "/home/agent/.cache/neojac/store/44ca0fa07b7694469a97f908ea81d555/libraries/sqlfile" }

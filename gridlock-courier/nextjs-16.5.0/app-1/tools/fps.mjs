@@ -1,0 +1,21 @@
+import { createRequire } from "node:module";
+const require = createRequire("/opt/bench/tests/package.json");
+const { chromium } = require("playwright");
+const url = process.argv[2] || "http://127.0.0.1:8080/?seed=7";
+const b = await chromium.launch({ args: ["--autoplay-policy=no-user-gesture-required"] });
+const c = await b.newContext({ viewport: { width: 1280, height: 900 } });
+const p = await c.newPage();
+await p.goto(url, { waitUntil: "load" });
+await p.waitForFunction(() => window.game);
+await p.evaluate(() => window.game.start());
+const r = await p.evaluate(async () => {
+  const g = window.game; const out = [];
+  const pr = g.press("ArrowUp", 1500);
+  const t0 = performance.now();
+  await new Promise((res) => { function f(t) { const s = g.state(); out.push({ t: Math.round(t - t0), x: +s.x.toFixed(1), sp: +s.speed.toFixed(1), h: s.heading, cam: s.camera && +s.camera.x.toFixed(1) }); if (t - t0 < 1500) requestAnimationFrame(f); else res(); } requestAnimationFrame(f); });
+  await pr; return out;
+});
+console.log(r.length, "frames"); console.log(JSON.stringify(r));
+const gl = await p.evaluate(() => { const c = document.createElement("canvas"); const g = c.getContext("webgl"); const e = g.getExtension("WEBGL_debug_renderer_info"); return e ? g.getParameter(e.UNMASKED_RENDERER_WEBGL) : "?"; });
+console.log(gl);
+await b.close();

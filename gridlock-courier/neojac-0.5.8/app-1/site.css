@@ -1,0 +1,582 @@
+:root {
+    --ink: #f3f5f8;
+    --muted: #9ba5b5;
+    --accent: #f6c443;
+    --danger: #ff5d52;
+    --good: #7be08a;
+    --glass: rgba(12, 15, 21, 0.8);
+    --glass-solid: rgba(14, 17, 24, 0.94);
+    --line: rgba(255, 255, 255, 0.12);
+    --radius: 10px;
+    --gap: 12px;
+    --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html,
+body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #0d1016;
+    color: var(--ink);
+    font-family: var(--font);
+    font-size: 14px;
+    line-height: 1.35;
+}
+
+.hidden {
+    display: none !important;
+}
+
+/* The game fills the window */
+canvas.game {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 100vw;
+    height: 100vh;
+    display: block;
+    background: #b3c7e0;
+}
+
+canvas.minimap {
+    position: fixed;
+    top: var(--gap);
+    right: var(--gap);
+    width: 232px;
+    height: 160px;
+    z-index: 20;
+    border: 1px solid rgba(255, 255, 255, 0.55);
+    border-radius: var(--radius);
+    background: #3f4a3a;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+    pointer-events: none;
+}
+
+/* Heads-up display */
+.hud {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 100vw;
+    height: 100vh;
+    z-index: 10;
+    pointer-events: none;
+    user-select: none;
+    font-variant-numeric: tabular-nums;
+}
+
+.hud-card {
+    background: var(--glass);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 8px 14px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+
+.hud-label {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--muted);
+}
+
+.hud-value {
+    font-size: 20px;
+    font-weight: 700;
+    color: var(--ink);
+    min-height: 27px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.hud-top {
+    position: absolute;
+    top: var(--gap);
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    gap: 26px;
+    white-space: nowrap;
+}
+
+.hud-stat {
+    min-width: 62px;
+}
+
+.hud-pip {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.16);
+}
+
+.hud-pip.hud-on {
+    background: var(--danger);
+    box-shadow: 0 0 6px rgba(255, 93, 82, 0.7);
+}
+
+.hud-bad {
+    color: var(--danger);
+}
+
+.hud-dim {
+    color: var(--muted);
+}
+
+.hud-armed {
+    color: var(--accent);
+}
+
+.hud-toast {
+    position: absolute;
+    top: 86px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 8px 20px;
+    border-radius: 999px;
+    background: var(--glass);
+    border: 1px solid var(--line);
+    font-size: 18px;
+    font-weight: 700;
+    white-space: nowrap;
+    display: none;
+}
+
+.hud-toast.hud-show {
+    display: block;
+}
+
+.hud-right {
+    position: absolute;
+    top: 184px;
+    right: var(--gap);
+    width: 232px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.hud-wanted {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.hud-wanted.hud-hot {
+    border-color: rgba(246, 196, 67, 0.6);
+}
+
+.hud-stars {
+    display: flex;
+    gap: 3px;
+}
+
+.hud-star {
+    font-size: 20px;
+    line-height: 1;
+    color: rgba(255, 255, 255, 0.18);
+}
+
+.hud-star.hud-on {
+    color: var(--accent);
+    text-shadow: 0 0 8px rgba(246, 196, 67, 0.7);
+}
+
+.hud-status {
+    font-size: 14px;
+    font-weight: 700;
+    text-align: center;
+}
+
+.hud-status.hud-alert {
+    color: #fff;
+    background: rgba(190, 36, 30, 0.88);
+    border-color: rgba(255, 140, 130, 0.7);
+}
+
+.hud-status.hud-carry {
+    color: var(--accent);
+}
+
+.hud-bottom {
+    position: absolute;
+    right: var(--gap);
+    bottom: var(--gap);
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+}
+
+.hud-weapon {
+    min-width: 110px;
+}
+
+.hud-speed {
+    width: 190px;
+}
+
+.hud-speed-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+}
+
+.hud-big {
+    font-size: 34px;
+    line-height: 1.1;
+    min-height: 0;
+}
+
+.hud-unit {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+}
+
+.hud-bar {
+    position: relative;
+    height: 6px;
+    margin: 6px 0 2px;
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.14);
+}
+
+.hud-bar-fill {
+    height: 100%;
+    width: 0;
+    border-radius: 3px;
+    background: var(--good);
+}
+
+.hud-bar-fill.hud-bad {
+    background: var(--danger);
+}
+
+.hud-bar-tick {
+    position: absolute;
+    top: -3px;
+    width: 2px;
+    height: 12px;
+    background: var(--ink);
+}
+
+.hud-hint {
+    position: absolute;
+    left: 50%;
+    bottom: var(--gap);
+    transform: translateX(-50%);
+    padding: 6px 16px;
+    border-radius: 999px;
+    background: var(--glass);
+    border: 1px solid var(--line);
+    font-size: 13px;
+    font-weight: 600;
+    color: #d5dae3;
+    white-space: pre;
+}
+
+.hud-idle .hud-hint,
+.hud-over .hud-hint,
+.hud-idle .hud-right,
+.hud-idle .hud-bottom {
+    display: none;
+}
+
+.hud-banner {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    margin: 0 auto;
+    width: max-content;
+    max-width: 90%;
+    padding: 22px 36px;
+    border-radius: 14px;
+    background: var(--glass);
+    border: 1px solid var(--line);
+    text-align: center;
+    display: none;
+}
+
+.hud-banner.hud-show {
+    display: block;
+}
+
+.menu-open .hud-banner {
+    left: 352px;
+    max-width: calc(90% - 352px);
+}
+
+.hud-banner-title {
+    font-size: 40px;
+    font-weight: 800;
+    letter-spacing: 0.02em;
+    color: var(--accent);
+}
+
+.hud-banner-line {
+    margin-top: 6px;
+    font-size: 19px;
+    font-weight: 600;
+}
+
+.hud-banner-sub {
+    margin-top: 8px;
+    font-size: 14px;
+    color: var(--muted);
+}
+
+/* Menu: account and leaderboard */
+button {
+    font-family: var(--font);
+    font-size: 14px;
+    font-weight: 700;
+    padding: 8px 14px;
+    border-radius: 8px;
+    border: none;
+    background: var(--accent);
+    color: #16181d;
+    cursor: pointer;
+}
+
+button:hover {
+    filter: brightness(1.08);
+}
+
+button:focus-visible,
+input:focus-visible {
+    outline: 2px solid #fff;
+    outline-offset: 1px;
+}
+
+button:disabled {
+    opacity: 0.6;
+    cursor: default;
+}
+
+.menu-toggle {
+    position: fixed;
+    top: var(--gap);
+    left: var(--gap);
+    z-index: 40;
+    min-width: 116px;
+    height: 40px;
+    background: var(--glass);
+    color: var(--ink);
+    border: 1px solid var(--line);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+
+.menu {
+    position: fixed;
+    top: 64px;
+    left: var(--gap);
+    z-index: 30;
+    width: 328px;
+    max-height: calc(100vh - 64px - var(--gap));
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.panel {
+    flex: none;
+    background: var(--glass-solid);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+
+.brand h1 {
+    margin: 0;
+    font-size: 24px;
+    font-weight: 800;
+    letter-spacing: 0.02em;
+    color: var(--accent);
+}
+
+.tagline {
+    margin: 4px 0 10px;
+    color: #c6ccd6;
+    font-size: 13px;
+}
+
+.primary {
+    width: 100%;
+    padding: 10px 14px;
+    font-size: 16px;
+}
+
+.keys {
+    list-style: none;
+    margin: 10px 0 0;
+    padding: 0;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px 10px;
+    font-size: 12px;
+    color: var(--muted);
+}
+
+kbd {
+    font-family: var(--font);
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--ink);
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.08);
+}
+
+.panel h2 {
+    margin: 0 0 6px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--muted);
+}
+
+.panel p {
+    margin: 4px 0 8px;
+}
+
+.forms {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+}
+
+form {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+}
+
+input {
+    width: 100%;
+    padding: 7px 8px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(0, 0, 0, 0.35);
+    color: var(--ink);
+    font-family: var(--font);
+    font-size: 13px;
+}
+
+.error {
+    margin: 10px 0 0 !important;
+    color: #ffb1aa;
+    background: rgba(190, 36, 30, 0.3);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 13px;
+}
+
+.account {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.account p {
+    margin: 0;
+}
+
+.board {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    counter-reset: rank;
+    font-variant-numeric: tabular-nums;
+}
+
+.board li {
+    counter-increment: rank;
+    display: flex;
+    gap: 8px;
+    padding: 3px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    font-size: 13px;
+}
+
+.board li:last-child {
+    border-bottom: none;
+}
+
+.board li::before {
+    content: counter(rank);
+    width: 18px;
+    color: var(--muted);
+}
+
+.board li span:first-child {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.board li span:last-child {
+    font-weight: 700;
+    color: var(--good);
+}
+
+.empty {
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.hud-damage-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 8px;
+}
+
+.hud-bar-thin {
+    height: 4px;
+    margin-top: 4px;
+}
+
+.hud-bar-fill.hud-dmg {
+    background: var(--warn, #f0b340);
+}
+
+.hud-bar-fill.hud-dmg.hud-bad {
+    background: var(--danger);
+}
+
+/* Context prompt: what the player can do right now */
+.hud-prompt {
+    position: absolute;
+    left: 50%;
+    bottom: 64px;
+    transform: translateX(-50%);
+    padding: 10px 22px;
+    border-radius: 999px;
+    background: var(--glass-solid);
+    border: 1px solid var(--accent);
+    color: var(--ink);
+    font-size: 17px;
+    font-weight: 700;
+    white-space: pre;
+}
+
+.hud-prompt[hidden] {
+    display: none;
+}

@@ -1,0 +1,10 @@
+[project]
+name = "gridlock"
+
+[spaces.site.ui]
+plugin = "dom"
+
+[spaces.site.document]
+title = "Gridlock Courier"
+lang = "en"
+noscript = "Gridlock Courier needs JavaScript."

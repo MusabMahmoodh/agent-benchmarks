@@ -1,0 +1,36 @@
+import { createRequire } from "node:module";
+const require = createRequire("/opt/bench/tests/package.json");
+const { chromium } = require("playwright");
+const b = await chromium.launch();
+const p = await (await b.newContext({ viewport: { width: 1280, height: 900 } })).newPage();
+await p.goto("http://127.0.0.1:8080/?seed=7", { waitUntil: "load" });
+await p.waitForFunction(() => window.game);
+await p.evaluate(() => { window.game.start(); });
+await p.waitForTimeout(1500);
+const r = await p.evaluate(async () => {
+  const c = document.querySelector('[data-testid="game-canvas"]');
+  const gl = c.getContext("webgl");
+  const e = gl.getExtension("WEBGL_debug_renderer_info");
+  const out = { r: e && gl.getParameter(e.UNMASKED_RENDERER_WEBGL), size: [c.width, c.height] };
+  let calls = 0, verts = 0; const od = gl.drawArrays.bind(gl);
+  gl.drawArrays = (m, f, n) => { calls++; verts += n; od(m, f, n); };
+  await new Promise((r) => requestAnimationFrame(() => { calls = 0; verts = 0; requestAnimationFrame(r); }));
+  out.calls = calls; out.verts = verts;
+  gl.drawArrays = od;
+  const ts = []; await new Promise((r) => { function f(t) { ts.push(t); if (ts.length < 20) requestAnimationFrame(f); else r(); } requestAnimationFrame(f); });
+  out.dt = ts.slice(1).map((t, i) => Math.round(t - ts[i]));
+  // how long does a frame's worth of GL take when forced to finish?
+  const t0 = performance.now(); for (let i = 0; i < 5; i++) { window.game.debugView(null); gl.finish(); } out.drawFinishMs = (performance.now() - t0) / 5;
+  const t1 = performance.now(); for (let i = 0; i < 5; i++) { window.game.debugView(null); } out.drawJsMs = (performance.now() - t1) / 5;
+  return out;
+});
+console.log(JSON.stringify(r));
+const cdp = await p.context().newCDPSession(p);
+await cdp.send("Profiler.enable"); await cdp.send("Profiler.start");
+await p.waitForTimeout(3000);
+const { profile } = await cdp.send("Profiler.stop");
+const self = new Map(); const dt = profile.timeDeltas; const byId = new Map(profile.nodes.map((n) => [n.id, n]));
+profile.samples.forEach((id, i) => { const n = byId.get(id); const k = n.callFrame.functionName + ":" + n.callFrame.lineNumber; self.set(k, (self.get(k) || 0) + dt[i]); });
+const tot = [...self.values()].reduce((a, b) => a + b, 0);
+console.log([...self.entries()].sort((a, b) => b[1] - a[1]).slice(0, 14).map(([k, v]) => `${k} ${(100 * v / tot).toFixed(1)}%`).join("\n"));
+await b.close();

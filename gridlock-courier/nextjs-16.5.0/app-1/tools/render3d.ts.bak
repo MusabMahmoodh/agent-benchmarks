@@ -1,0 +1,407 @@
+// WebGL renderer for Gridlock Courier. All geometry, colours and textures are generated here.
+// Scene coordinates: x and y are the map's units (x right, y down the map), z is height above the street.
+
+export type Vec3 = { x: number; y: number; z: number };
+
+export type SceneStatic = {
+  cols: number;
+  rows: number;
+  tile: number;
+  road: boolean[][];
+  colors: string[][];
+  heights: number[][];
+};
+
+export type SceneDynamic = {
+  camera: Vec3;
+  look: Vec3;
+  time: number;
+  car: { x: number; y: number; angle: number; visible: boolean; carrying: boolean };
+  police: { x: number; y: number; angle: number }[];
+  pickup: { x: number; y: number } | null;
+  target: { x: number; y: number } | null;
+};
+
+const FLOATS = 10; // pos3 normal3 color3 material1
+// materials
+const M_PLAIN = 0;
+const M_WALL = 1;
+const M_ROAD = 2;
+const M_GLOW = 3;
+const M_GROUND = 4;
+const M_GLASS = 5;
+
+type RGB = [number, number, number];
+
+function hexRgb(h: string): RGB {
+  const v = parseInt(h.slice(1), 16);
+  return [((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255];
+}
+
+class MeshBuilder {
+  data: number[] = [];
+  get count() {
+    return this.data.length / FLOATS;
+  }
+  private v(p: number[], n: number[], c: RGB, m: number) {
+    this.data.push(p[0], p[1], p[2], n[0], n[1], n[2], c[0], c[1], c[2], m);
+  }
+  quad(a: number[], b: number[], c: number[], d: number[], n: number[], col: RGB, m: number) {
+    this.v(a, n, col, m); this.v(b, n, col, m); this.v(c, n, col, m);
+    this.v(a, n, col, m); this.v(c, n, col, m); this.v(d, n, col, m);
+  }
+  tri(a: number[], b: number[], c: number[], n: number[], col: RGB, m: number) {
+    this.v(a, n, col, m); this.v(b, n, col, m); this.v(c, n, col, m);
+  }
+  // Box centred at (cx, cy) on the ground plane, from z0 to z0 + h, rotated by yaw around z.
+  box(cx: number, cy: number, z0: number, lx: number, ly: number, h: number, yaw: number, col: RGB, m = M_PLAIN, topCol?: RGB, topM?: number, bottom = false) {
+    const c = Math.cos(yaw), s = Math.sin(yaw);
+    const hx = lx / 2, hy = ly / 2;
+    const P = (x: number, y: number, z: number) => [cx + x * c - y * s, cy + x * s + y * c, z];
+    const N = (x: number, y: number) => [x * c - y * s, x * s + y * c, 0];
+    const z1 = z0 + h;
+    const p000 = P(-hx, -hy, z0), p100 = P(hx, -hy, z0), p110 = P(hx, hy, z0), p010 = P(-hx, hy, z0);
+    const p001 = P(-hx, -hy, z1), p101 = P(hx, -hy, z1), p111 = P(hx, hy, z1), p011 = P(-hx, hy, z1);
+    this.quad(p100, p110, p111, p101, N(1, 0), col, m);
+    this.quad(p010, p000, p001, p011, N(-1, 0), col, m);
+    this.quad(p110, p010, p011, p111, N(0, 1), col, m);
+    this.quad(p000, p100, p101, p001, N(0, -1), col, m);
+    this.quad(p001, p101, p111, p011, [0, 0, 1], topCol ?? col, topM ?? m);
+    if (bottom) this.quad(p000, p010, p110, p100, [0, 0, -1], col, m);
+  }
+  // Vertical prism (approximate cylinder) with n sides.
+  prism(cx: number, cy: number, z0: number, r: number, h: number, n: number, col: RGB, m = M_PLAIN) {
+    for (let i = 0; i < n; i++) {
+      const a0 = (i / n) * Math.PI * 2, a1 = ((i + 1) / n) * Math.PI * 2, am = (a0 + a1) / 2;
+      const x0 = cx + Math.cos(a0) * r, y0 = cy + Math.sin(a0) * r;
+      const x1 = cx + Math.cos(a1) * r, y1 = cy + Math.sin(a1) * r;
+      const nn = [Math.cos(am), Math.sin(am), 0];
+      this.quad([x0, y0, z0], [x1, y1, z0], [x1, y1, z0 + h], [x0, y0, z0 + h], nn, col, m);
+      this.tri([cx, cy, z0 + h], [x0, y0, z0 + h], [x1, y1, z0 + h], [0, 0, 1], col, m);
+    }
+  }
+  // Flat ring lying on the ground.
+  ring(cx: number, cy: number, z: number, r0: number, r1: number, n: number, col: RGB, m = M_GLOW) {
+    for (let i = 0; i < n; i++) {
+      const a0 = (i / n) * Math.PI * 2, a1 = ((i + 1) / n) * Math.PI * 2;
+      const c0 = Math.cos(a0), s0 = Math.sin(a0), c1 = Math.cos(a1), s1 = Math.sin(a1);
+      this.quad([cx + c0 * r0, cy + s0 * r0, z], [cx + c1 * r0, cy + s1 * r0, z], [cx + c1 * r1, cy + s1 * r1, z], [cx + c0 * r1, cy + s0 * r1, z], [0, 0, 1], col, m);
+    }
+  }
+}
+
+const VS = `
+attribute vec3 aPos;
+attribute vec3 aNor;
+attribute vec3 aCol;
+attribute float aMat;
+uniform mat4 uVP;
+varying vec3 vPos;
+varying vec3 vNor;
+varying vec3 vCol;
+varying float vMat;
+void main() {
+  vPos = aPos; vNor = aNor; vCol = aCol; vMat = aMat;
+  gl_Position = uVP * vec4(aPos, 1.0);
+}`;
+
+const FS = `
+precision mediump float;
+varying vec3 vPos;
+varying vec3 vNor;
+varying vec3 vCol;
+varying float vMat;
+uniform vec3 uLight;
+uniform vec3 uEye;
+uniform vec3 uSky;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+void main() {
+  vec3 n = normalize(vNor);
+  vec3 col = vCol;
+  float m = vMat;
+  if (m > 2.5 && m < 3.5) {
+    gl_FragColor = vec4(col, 1.0);
+  } else {
+    if (m > 0.5 && m < 1.5) {
+      // building wall: a grid of windows
+      float u = abs(n.x) > 0.5 ? vPos.y : vPos.x;
+      vec2 g = vec2(fract(u / 7.0), fract((vPos.z - 3.0) / 8.0));
+      float win = step(0.22, g.x) * step(g.x, 0.78) * step(0.3, g.y) * step(g.y, 0.8) * step(5.0, vPos.z);
+      float lit = step(0.82, hash(floor(vec2(u / 7.0, (vPos.z - 3.0) / 8.0)) + floor(vPos.xy / 40.0)));
+      vec3 glass = mix(vec3(0.18, 0.26, 0.36), vec3(1.0, 0.86, 0.5), lit);
+      col = mix(col, glass, win);
+    } else if (m > 1.5 && m < 2.5) {
+      // asphalt grain
+      float h = hash(floor(vPos.xy * 0.7));
+      col *= 0.9 + 0.2 * h;
+    } else if (m > 3.5 && m < 4.5) {
+      float h = hash(floor(vPos.xy * 0.25));
+      col *= 0.85 + 0.3 * h;
+    }
+    float diff = max(dot(n, uLight), 0.0);
+    float hemi = 0.5 + 0.5 * n.z;
+    vec3 lightCol = vec3(0.30, 0.32, 0.38) * (0.6 + 0.6 * hemi) + vec3(1.0, 0.95, 0.85) * diff * 0.75;
+    col = col * lightCol;
+    if (m > 4.5) {
+      vec3 v = normalize(uEye - vPos);
+      vec3 r = reflect(-uLight, n);
+      col += vec3(0.6) * pow(max(dot(r, v), 0.0), 24.0);
+    }
+    gl_FragColor = vec4(col, 1.0);
+  }
+  float d = distance(uEye, vPos);
+  float f = clamp((d - 450.0) / 900.0, 0.0, 0.7);
+  gl_FragColor.rgb = mix(gl_FragColor.rgb, uSky, f);
+}`;
+
+function perspective(fovy: number, aspect: number, near: number, far: number): Float32Array {
+  const f = 1 / Math.tan(fovy / 2);
+  const nf = 1 / (near - far);
+  // Mirrored in x: the map's y axis points "down", so the scene is left-handed; mirroring keeps
+  // left and right where a driver expects them.
+  return new Float32Array([-f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0]);
+}
+
+function lookAt(e: Vec3, t: Vec3, up: number[]): Float32Array {
+  let zx = e.x - t.x, zy = e.y - t.y, zz = e.z - t.z;
+  let l = Math.hypot(zx, zy, zz) || 1;
+  zx /= l; zy /= l; zz /= l;
+  let xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
+  l = Math.hypot(xx, xy, xz) || 1;
+  xx /= l; xy /= l; xz /= l;
+  const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+  return new Float32Array([
+    xx, yx, zx, 0,
+    xy, yy, zy, 0,
+    xz, yz, zz, 0,
+    -(xx * e.x + xy * e.y + xz * e.z), -(yx * e.x + yy * e.y + yz * e.z), -(zx * e.x + zy * e.y + zz * e.z), 1,
+  ]);
+}
+
+function mul(a: Float32Array, b: Float32Array): Float32Array {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++)
+    for (let r = 0; r < 4; r++) {
+      let s = 0;
+      for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+      o[c * 4 + r] = s;
+    }
+  return o;
+}
+
+export class Renderer3D {
+  private gl: WebGLRenderingContext;
+  private prog: WebGLProgram;
+  private staticBuf: WebGLBuffer;
+  private staticCount = 0;
+  private dynBuf: WebGLBuffer;
+  private loc: { pos: number; nor: number; col: number; mat: number; vp: WebGLUniformLocation | null; light: WebGLUniformLocation | null; eye: WebGLUniformLocation | null; sky: WebGLUniformLocation | null };
+  private sky: RGB = [0.55, 0.7, 0.86];
+
+  static create(canvas: HTMLCanvasElement, scene: SceneStatic): Renderer3D | null {
+    const opts: WebGLContextAttributes = { antialias: false, preserveDrawingBuffer: true, alpha: false };
+    const gl = (canvas.getContext("webgl", opts) || canvas.getContext("experimental-webgl", opts)) as WebGLRenderingContext | null;
+    if (!gl) return null;
+    try {
+      return new Renderer3D(gl, scene);
+    } catch {
+      return null;
+    }
+  }
+
+  private constructor(gl: WebGLRenderingContext, scene: SceneStatic) {
+    this.gl = gl;
+    const sh = (type: number, src: string) => {
+      const s = gl.createShader(type)!;
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) || "shader");
+      return s;
+    };
+    const p = gl.createProgram()!;
+    gl.attachShader(p, sh(gl.VERTEX_SHADER, VS));
+    gl.attachShader(p, sh(gl.FRAGMENT_SHADER, FS));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) || "link");
+    this.prog = p;
+    this.loc = {
+      pos: gl.getAttribLocation(p, "aPos"),
+      nor: gl.getAttribLocation(p, "aNor"),
+      col: gl.getAttribLocation(p, "aCol"),
+      mat: gl.getAttribLocation(p, "aMat"),
+      vp: gl.getUniformLocation(p, "uVP"),
+      light: gl.getUniformLocation(p, "uLight"),
+      eye: gl.getUniformLocation(p, "uEye"),
+      sky: gl.getUniformLocation(p, "uSky"),
+    };
+    this.staticBuf = gl.createBuffer()!;
+    this.dynBuf = gl.createBuffer()!;
+    const mb = this.buildCity(scene);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.staticBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(mb.data), gl.STATIC_DRAW);
+    this.staticCount = mb.count;
+    gl.enable(gl.DEPTH_TEST);
+    gl.disable(gl.CULL_FACE);
+  }
+
+  private buildCity(s: SceneStatic): MeshBuilder {
+    const mb = new MeshBuilder();
+    const T = s.tile, W = s.cols * T, H = s.rows * T;
+    // land outside the city
+    const grass: RGB = [0.36, 0.5, 0.3];
+    const ext = 1600;
+    mb.quad([-ext, -ext, -0.5], [W + ext, -ext, -0.5], [W + ext, H + ext, -0.5], [-ext, H + ext, -0.5], [0, 0, 1], grass, M_GROUND);
+    // city edge wall
+    const wall: RGB = [0.55, 0.52, 0.48];
+    mb.box(W / 2, -3, 0, W + 12, 6, 7, 0, wall);
+    mb.box(W / 2, H + 3, 0, W + 12, 6, 7, 0, wall);
+    mb.box(-3, H / 2, 0, 6, H, 7, 0, wall);
+    mb.box(W + 3, H / 2, 0, 6, H, 7, 0, wall);
+    const asphalt: RGB = [0.27, 0.28, 0.31];
+    const walk: RGB = [0.74, 0.72, 0.66];
+    const lane: RGB = [0.93, 0.82, 0.38];
+    for (let r = 0; r < s.rows; r++)
+      for (let c = 0; c < s.cols; c++) {
+        const x = c * T, y = r * T;
+        if (s.road[r][c]) {
+          mb.quad([x, y, 0], [x + T, y, 0], [x + T, y + T, 0], [x, y + T, 0], [0, 0, 1], asphalt, M_ROAD);
+          const L = c > 0 && s.road[r][c - 1], R = c < s.cols - 1 && s.road[r][c + 1];
+          const U = r > 0 && s.road[r - 1][c], D = r < s.rows - 1 && s.road[r + 1][c];
+          const z = 0.15;
+          if ((L || R) && !(U || D)) {
+            for (const o of [4, 24]) mb.quad([x + o, y + T / 2 - 1, z], [x + o + 12, y + T / 2 - 1, z], [x + o + 12, y + T / 2 + 1, z], [x + o, y + T / 2 + 1, z], [0, 0, 1], lane, M_PLAIN);
+          } else if ((U || D) && !(L || R)) {
+            for (const o of [4, 24]) mb.quad([x + T / 2 - 1, y + o, z], [x + T / 2 + 1, y + o, z], [x + T / 2 + 1, y + o + 12, z], [x + T / 2 - 1, y + o + 12, z], [0, 0, 1], lane, M_PLAIN);
+          } else if (L || R || U || D) {
+            // crossing: zebra stripes
+            for (let k = 0; k < 4; k++) {
+              const o = 6 + k * 8;
+              mb.quad([x + o, y + 3, z], [x + o + 4, y + 3, z], [x + o + 4, y + 7, z], [x + o, y + 7, z], [0, 0, 1], [0.85, 0.85, 0.85], M_PLAIN);
+            }
+          }
+        } else {
+          // sidewalk slab and building
+          mb.box(x + T / 2, y + T / 2, 0, T, T, 1.2, 0, walk);
+          const h = s.heights[r][c];
+          const col = hexRgb(s.colors[r][c]);
+          const roof: RGB = [col[0] * 0.75, col[1] * 0.75, col[2] * 0.75];
+          mb.box(x + T / 2, y + T / 2, 1.2, T - 8, T - 8, h, 0, col, M_WALL, roof, M_PLAIN);
+          // roof details
+          if (h > 50) mb.box(x + T / 2 + 4, y + T / 2 - 3, 1.2 + h, 10, 8, 5, 0, [0.6, 0.6, 0.62]);
+          else mb.box(x + T / 2, y + T / 2, 1.2 + h, T - 6, T - 6, 1.5, 0, [col[0] * 0.6, col[1] * 0.6, col[2] * 0.6]);
+          // a tree on some sidewalk corners
+          if ((r * 7 + c * 13) % 5 === 0) {
+            mb.prism(x + 3, y + 3, 1.2, 1, 7, 5, [0.4, 0.28, 0.18]);
+            mb.box(x + 3, y + 3, 7, 6, 6, 6, 0.5, [0.2, 0.5, 0.25]);
+          }
+        }
+      }
+    return mb;
+  }
+
+  private buildDynamic(d: SceneDynamic): MeshBuilder {
+    const mb = new MeshBuilder();
+    const t = d.time;
+    // pickup: a floating, turning parcel above a glowing pad
+    if (d.pickup) {
+      const { x, y } = d.pickup;
+      const pulse = 0.5 + 0.5 * Math.sin(t * 5);
+      mb.ring(x, y, 0.3, 11, 15, 24, [1, 0.6 + 0.2 * pulse, 0.15]);
+      const bob = 8 + 3 * Math.sin(t * 3);
+      mb.box(x, y, bob, 12, 12, 12, t * 1.5, [0.78, 0.48, 0.12], M_PLAIN, [0.85, 0.55, 0.16]);
+      mb.box(x, y, bob + 12, 13, 3, 0.6, t * 1.5, [1, 0.95, 0.75]);
+      mb.prism(x, y, 0.3, 1.2, 60, 6, [1, 0.75, 0.25], M_GLOW);
+    }
+    // target: a green beacon with rings
+    if (d.target) {
+      const { x, y } = d.target;
+      const pulse = 0.5 + 0.5 * Math.sin(t * 5);
+      mb.ring(x, y, 0.3, 12, 15, 28, [0.2, 0.9, 0.45]);
+      mb.ring(x, y, 0.35, 5, 7, 20, [0.2, 0.9, 0.45]);
+      mb.prism(x, y, 0.3, 2.2, 70, 8, [0.3 + 0.3 * pulse, 1, 0.55], M_GLOW);
+      const rz = 10 + ((t * 20) % 40);
+      mb.ring(x, y, rz, 7, 9, 20, [0.4, 1, 0.6]);
+    }
+    // police cars
+    const blink = Math.floor(t * 6.5) % 2 === 0;
+    for (const p of d.police) {
+      const a = p.angle;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      const at = (fx: number, fy: number) => [p.x + fx * ca - fy * sa, p.y + fx * sa + fy * ca];
+      this.wheels(mb, p.x, p.y, a);
+      mb.box(p.x, p.y, 2, 22, 12, 5, a, [0.11, 0.16, 0.36]);
+      mb.box(p.x, p.y, 2.2, 8, 12.2, 4.6, a, [0.95, 0.95, 0.95]);
+      mb.box(p.x - 1 * ca, p.y - 1 * sa, 7, 11, 10, 4, a, [0.2, 0.3, 0.42], M_GLASS, [0.11, 0.16, 0.36], M_PLAIN);
+      const [lx, ly] = at(-1, -2.5), [rx, ry] = at(-1, 2.5);
+      mb.box(lx, ly, 11, 3, 4, 2, a, blink ? [1, 0.15, 0.15] : [0.4, 0.05, 0.05], blink ? M_GLOW : M_PLAIN);
+      mb.box(rx, ry, 11, 3, 4, 2, a, blink ? [0.15, 0.3, 0.4] : [0.2, 0.4, 1], blink ? M_PLAIN : M_GLOW);
+    }
+    // player car
+    const c = d.car;
+    if (c.visible) {
+      const a = c.angle, ca = Math.cos(a), sa = Math.sin(a);
+      const at = (fx: number, fy: number) => [c.x + fx * ca - fy * sa, c.y + fx * sa + fy * ca];
+      this.wheels(mb, c.x, c.y, a);
+      mb.box(c.x, c.y, 2, 22, 12, 5, a, [0.86, 0.22, 0.14]);
+      const [kx, ky] = at(-1.5, 0);
+      mb.box(kx, ky, 7, 11, 10, 4, a, [0.35, 0.55, 0.75], M_GLASS, [0.8, 0.2, 0.13], M_PLAIN);
+      for (const side of [-3.5, 3.5]) {
+        const [hx, hy] = at(11, side);
+        mb.box(hx, hy, 4, 0.8, 3, 1.6, a, [1, 0.95, 0.6], M_GLOW);
+        const [tx, ty] = at(-11, side);
+        mb.box(tx, ty, 4, 0.8, 3, 1.4, a, [0.9, 0.1, 0.1], M_GLOW);
+      }
+      if (c.carrying) {
+        const [px, py] = at(-7, 0);
+        mb.box(px, py, 7, 6, 7, 5, a, [0.78, 0.48, 0.12], M_PLAIN, [0.85, 0.55, 0.16]);
+      }
+    }
+    return mb;
+  }
+
+  private wheels(mb: MeshBuilder, x: number, y: number, a: number) {
+    const ca = Math.cos(a), sa = Math.sin(a);
+    for (const [fx, fy] of [[7, 6], [7, -6], [-7, 6], [-7, -6]]) {
+      mb.box(x + fx * ca - fy * sa, y + fx * sa + fy * ca, 0, 5, 2, 4, a, [0.08, 0.08, 0.09]);
+    }
+  }
+
+  render(d: SceneDynamic) {
+    const gl = this.gl;
+    const w = gl.drawingBufferWidth, h = gl.drawingBufferHeight;
+    gl.viewport(0, 0, w, h);
+    gl.clearColor(this.sky[0], this.sky[1], this.sky[2], 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.useProgram(this.prog);
+    const proj = perspective((58 * Math.PI) / 180, w / h, 2, 4000);
+    const view = lookAt(d.camera, d.look, [0, 0, 1]);
+    gl.uniformMatrix4fv(this.loc.vp, false, mul(proj, view));
+    const L = [0.45, -0.35, 0.82];
+    const ll = Math.hypot(L[0], L[1], L[2]);
+    gl.uniform3f(this.loc.light, L[0] / ll, L[1] / ll, L[2] / ll);
+    gl.uniform3f(this.loc.eye, d.camera.x, d.camera.y, d.camera.z);
+    gl.uniform3f(this.loc.sky, this.sky[0], this.sky[1], this.sky[2]);
+    this.drawBuffer(this.staticBuf, this.staticCount);
+    const dyn = this.buildDynamic(d);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.dynBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dyn.data), gl.DYNAMIC_DRAW);
+    this.drawBuffer(this.dynBuf, dyn.count);
+  }
+
+  private drawBuffer(buf: WebGLBuffer, count: number) {
+    if (!count) return;
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    const stride = FLOATS * 4;
+    const set = (loc: number, size: number, off: number) => {
+      if (loc < 0) return;
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, off * 4);
+    };
+    set(this.loc.pos, 3, 0);
+    set(this.loc.nor, 3, 3);
+    set(this.loc.col, 3, 6);
+    set(this.loc.mat, 1, 9);
+    gl.drawArrays(gl.TRIANGLES, 0, count);
+  }
+}
