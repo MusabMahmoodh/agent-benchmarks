@@ -103,3 +103,21 @@ impl engine_playing -> bool {
 impl siren_playing -> bool {
     return siren_on;
 }
+
+impl play_shot {
+    if actx is None or not unlocked {
+        return;
+    }
+    now = actx.currentTime;
+    o = actx.createOscillator();
+    o.type = "square";
+    o.frequency.setValueAtTime(520.0, now);
+    o.frequency.exponentialRampToValueAtTime(60.0, now + 0.14);
+    g = actx.createGain();
+    g.gain.setValueAtTime(0.32, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    o.connect(g);
+    g.connect(master);
+    o.start(now);
+    o.stop(now + 0.18);
+}

@@ -140,6 +140,8 @@ impl Game.reset_round {
     self.angle = -Math.PI / 2.0;
     self.speed = 0.0;
     self.steer = 0.0;
+    self.rebound = False;
+    self.stall = 0.0;
     self.score = 0;
     self.elapsed = 0.0;
     self.lives = START_LIVES;
@@ -166,6 +168,20 @@ impl Game.reset_round {
     }
     self.wanted = 0;
     self.arrests = 0;
+    self.pursuit_left = 0.0;
+    self.pursuit_reason = "";
+    self.was_speeding = False;
+    self.officers = [];
+    self.officer_time = 0.0;
+    for p in self.police {
+        p.parked = False;
+        p.hits = 0;
+        p.disabled = False;
+    }
+    self.ammo = 0;
+    self.shots = 0;
+    self.hits = 0;
+    self.shot_left = 0.0;
     self.helis = [];
     self.heli_timer = 0.0;
     self.weapon = "";
@@ -209,6 +225,8 @@ impl Game.teleport(px: float, py: float, heading: float) {
     self.angle = heading;
     self.speed = 0.0;
     self.steer = 0.0;
+    self.rebound = False;
+    self.stall = 0.0;
     self.touching = False;
     self.map_age = 99.0;
     if not self.on_foot and self.car_idx >= 0 and self.car_idx < len(self.cars) {
@@ -326,6 +344,9 @@ impl Game.step(dt: float, keys: Keys) {
     if self.grace > 0.0 {
         self.grace -= dt;
     }
+    if self.shot_left > 0.0 {
+        self.shot_left -= dt;
+    }
     if self.on_foot {
         self.walk(dt, keys);
     } else {
@@ -340,12 +361,37 @@ impl Game.step(dt: float, keys: Keys) {
     }
     self.move_traffic(dt);
     self.move_people(dt);
-    self.chasing = self.wanted > 0 or (not self.on_foot and abs(self.speed) > SPEED_LIMIT);
+    speeding = not self.on_foot and abs(self.speed) > SPEED_LIMIT;
+    if speeding {
+        was = self.was_speeding;
+        self.was_speeding = True;
+        if was and self.pursuit_left > 0.0 {
+            self.pursuit_left = PURSUIT_SECONDS;
+        } else {
+            self.offence("speeding");
+        }
+    } else {
+        self.was_speeding = False;
+    }
+    self.hit_things(dt);
+    if self.pursuit_left > 0.0 {
+        self.pursuit_left -= dt;
+        if self.wreck_mode() {
+            self.pursuit_left = max(self.pursuit_left, 5.0);
+        }
+        if self.pursuit_left <= 0.0 {
+            self.end_pursuit();
+            self.message = "You lost the police";
+            self.message_left = 2.0;
+        }
+    }
+    self.chasing = self.wanted > 0 or self.pursuit_left > 0.0;
     self.move_police(dt);
     self.move_helis(dt);
-    if self.grace <= 0.0 and self.chasing {
+    self.move_officers(dt);
+    if self.grace <= 0.0 and self.chasing and not self.wreck_mode() {
         for p in self.police {
-            if Math.hypot(p.x - self.x, p.y - self.y) < CATCH_RADIUS {
+            if not p.disabled and Math.hypot(p.x - self.x, p.y - self.y) < CATCH_RADIUS {
                 if self.wanted > 0 and (self.on_foot or abs(self.speed) < ARREST_SPEED) {
                     self.arrest();
                     self.grace = GRACE_SECONDS * 2.0;
@@ -392,23 +438,79 @@ impl Game.step(dt: float, keys: Keys) {
     }
 }
 
+impl Game.damage -> float {
+    if self.car_idx < 0 or self.car_idx >= len(self.cars) {
+        return 0.0;
+    }
+    return self.cars[self.car_idx].damage;
+}
+
+impl Game.wrecked -> bool {
+    return self.damage() >= 100.0;
+}
+
+impl Game.slow(amount: float) -> float {
+    d = max(0.0, min(amount, self.slow_left));
+    self.slow_left -= d;
+    return d;
+}
+
+impl Game.turn_factor -> float {
+    v = abs(self.speed);
+    if v <= 0.0 {
+        return 0.6;
+    }
+    if v < 30.0 {
+        return 0.6 + 0.4 * v / 30.0;
+    }
+    if v <= TURN_EASY {
+        return 1.0;
+    }
+    f = min(1.0, (v - TURN_EASY) / (TOP_SPEED - TURN_EASY));
+    return 1.0 - (1.0 - TURN_FAST) * f;
+}
+
 impl Game.drive(dt: float, keys: Keys) {
-    if keys.up {
+    wrecked = self.wrecked();
+    if self.stall > 0.0 {
+        self.stall -= dt;
+    }
+    powered = not wrecked and self.stall <= 0.0;
+    if self.rebound {
+        d = self.slow(REBOUND_RATE * dt);
+        if self.speed > self.bounce {
+            self.speed = max(self.bounce, self.speed - d);
+        } else {
+            self.speed = min(self.bounce, self.speed + d);
+        }
+        if self.speed == self.bounce {
+            self.rebound = False;
+        }
+    } elif powered and keys.up {
         if self.speed < 0.0 {
-            self.speed = min(0.0, self.speed + BRAKE * dt);
+            self.speed = min(0.0, self.speed + self.slow(BRAKE * dt));
         } else {
-            self.speed = min(TOP_SPEED, self.speed + ACCEL * dt);
+            pull = ACCEL * max(0.0, 1.0 - self.speed / (TOP_SPEED * ACCEL_FADE));
+            self.speed = min(TOP_SPEED, self.speed + pull * dt);
         }
-    } elif keys.down {
+    } elif powered and keys.down {
         if self.speed > 0.0 {
-            self.speed = max(0.0, self.speed - BRAKE * dt);
+            self.speed = max(0.0, self.speed - self.slow(BRAKE * dt));
         } else {
-            self.speed = max(-REVERSE_SPEED, self.speed - ACCEL * 0.6 * dt);
+            pull = REVERSE_ACCEL * max(0.0, 1.0 + self.speed / (REVERSE_SPEED * ACCEL_FADE));
+            self.speed = max(-REVERSE_SPEED, self.speed - pull * dt);
         }
-    } elif self.speed > 0.0 {
-        self.speed = max(0.0, self.speed - DRAG * dt);
-    } elif self.speed < 0.0 {
-        self.speed = min(0.0, self.speed + DRAG * dt);
+    } elif self.speed != 0.0 {
+        drag = DRAG + DRAG_K * abs(self.speed);
+        if wrecked {
+            drag = drag * 3.0;
+        }
+        d = self.slow(drag * dt);
+        if self.speed > 0.0 {
+            self.speed = max(0.0, self.speed - d);
+        } else {
+            self.speed = min(0.0, self.speed + d);
+        }
     }
     turn = 0.0;
     if keys.left {
@@ -416,6 +518,9 @@ impl Game.drive(dt: float, keys: Keys) {
     }
     if keys.right {
         turn += 1.0;
+    }
+    if wrecked {
+        turn = 0.0;
     }
     ds = turn - self.steer;
     step = STEER_RATE * dt;
@@ -425,16 +530,13 @@ impl Game.drive(dt: float, keys: Keys) {
         self.steer += step if ds > 0.0 else -step;
     }
     turn = self.steer;
-    if turn != 0.0 {
-        factor = 0.6;
-        if self.speed < 0.0 {
-            factor = -1.0;
-        } elif self.speed > 0.0 {
-            factor = 1.0;
-        }
+    if turn != 0.0 and not (wrecked and self.speed == 0.0) {
+        grip = self.turn_factor();
+        factor = -grip if self.speed < 0.0 else grip;
         da = turn * TURN_RATE * dt * factor;
-        da = max(-self.turn_left, min(self.turn_left, da));
-        self.turn_left -= abs(da);
+        room = self.turn_left * grip;
+        da = max(-room, min(room, da));
+        self.turn_left -= abs(da) / grip;
         self.angle += da;
     }
     if self.speed == 0.0 {
@@ -453,13 +555,31 @@ impl Game.drive(dt: float, keys: Keys) {
     } else {
         self.y = ny;
     }
-    if hit {
+    if hit and not self.rebound {
         impact = abs(self.speed);
-        self.speed = 0.0;
-        if impact > 20.0 or self.elapsed - self.last_hit > 1.0 {
+        counted = impact > BOUNCE_MIN or self.elapsed - self.last_hit > 1.0;
+        if impact > BOUNCE_MIN {
+            back = max(30.0, BOUNCE * impact);
+            self.bounce = -back if self.speed > 0.0 else back;
+            self.rebound = True;
+            self.stall = STALL_SECONDS;
+        } else {
+            self.speed = 0.0;
+        }
+        if counted {
             self.collisions += 1;
             self.message = "Crash!";
             self.message_left = 0.8;
+            if self.car_idx >= 0 and self.car_idx < len(self.cars) {
+                car = self.cars[self.car_idx];
+                dmg = max(1.0, CRASH_DAMAGE * Math.pow(impact / TOP_SPEED, 1.5));
+                car.damage = min(100.0, car.damage + dmg);
+                if car.damage >= 100.0 {
+                    self.message = "Car wrecked! The police are coming";
+                    self.message_left = 3.0;
+                    self.offence("wrecked car");
+                }
+            }
         }
         self.last_hit = self.elapsed;
     }
@@ -512,9 +632,11 @@ impl Game.move_police(dt: float) {
     if not self.chasing {
         for p in self.police {
             p.speed = max(0.0, p.speed - POLICE_ACCEL * dt);
+            p.parked = False;
         }
         return;
     }
+    wreck = self.wreck_mode();
     self.map_age += dt;
     if self.map_age > 0.2 or len(self.dist_map) == 0 {
         self.build_map();
@@ -523,6 +645,11 @@ impl Game.move_police(dt: float) {
         return;
     }
     for p in self.police {
+        if p.disabled {
+            p.speed = 0.0;
+            p.parked = False;
+            continue;
+        }
         pc = int(Math.floor(p.x / TILE));
         pr = int(Math.floor(p.y / TILE));
         tx = self.x;
@@ -546,6 +673,17 @@ impl Game.move_police(dt: float) {
                 }
             }
         }
+        p.parked = False;
+        if wreck and here_d <= 2 and Math.hypot(self.x - p.x, self.y - p.y) < OFFICER_STOP {
+            p.parked = True;
+            p.speed = 0.0;
+            da = Math.atan2(self.y - p.y, self.x - p.x) - p.angle;
+            da = Math.atan2(Math.sin(da), Math.cos(da));
+            if abs(da) < 1.2 {
+                p.angle += da * (1.0 - Math.exp(-POLICE_TURN * dt));
+            }
+            continue;
+        }
         dx = tx - p.x;
         dy = ty - p.y;
         dist = Math.sqrt(dx * dx + dy * dy);
@@ -568,9 +706,13 @@ impl Game.catch_player {
     }
     self.lives -= 1;
     for p in self.police {
+        if p.disabled {
+            continue;
+        }
         p.x = p.home_x;
         p.y = p.home_y;
         p.speed = 0.0;
+        p.parked = False;
     }
     self.message = "Caught by the police!";
     self.message_left = 1.5;
@@ -587,6 +729,9 @@ impl Game.end_round {
     self.over = True;
     self.running = False;
     self.chasing = False;
+    self.pursuit_left = 0.0;
+    self.pursuit_reason = "";
+    self.officers = [];
 }
 
 impl Game.pick_up {
@@ -946,6 +1091,7 @@ impl Game.toggle_car -> bool {
         self.message = "Car stolen!" if stolen else "In the car";
         self.message_left = 1.2;
         if stolen {
+            self.offence("car theft");
             self.raise_wanted(1);
         }
         return True;
@@ -980,6 +1126,8 @@ impl Game.toggle_car -> bool {
     self.y = spot_y;
     self.speed = 0.0;
     self.steer = 0.0;
+    self.rebound = False;
+    self.stall = 0.0;
     self.touching = False;
     self.chasing = False;
     self.map_age = 99.0;
@@ -1146,6 +1294,7 @@ impl Game.setup_people {
         p.x = a.x + (b.x - a.x) * f;
         p.y = a.y + (b.y - a.y) * f;
         p.angle = Math.atan2(b.y - a.y, b.x - a.x);
+        p.pace = p.speed;
         self.people.append(p);
     }
 }
@@ -1156,27 +1305,33 @@ impl Game.move_people(dt: float) {
         dx = t.x - p.x;
         dy = t.y - p.y;
         dist = Math.sqrt(dx * dx + dy * dy);
-        stride = p.speed * dt;
-        if dist <= stride or dist < 0.001 {
-            p.x = t.x;
-            p.y = t.y;
+        if dist < 3.0 {
             self.next_corner(p);
             t = self.corner(p.ci, p.ri, p.sx, p.sy);
             dx = t.x - p.x;
             dy = t.y - p.y;
             dist = Math.sqrt(dx * dx + dy * dy);
-            stride = max(0.0, stride - dist);
-            stride = 0.0;
+        }
+        if dist < 0.001 {
+            continue;
+        }
+        da = Math.atan2(dy, dx) - p.angle;
+        da = Math.atan2(Math.sin(da), Math.cos(da));
+        p.angle += da * (1.0 - Math.exp(-7.0 * dt));
+        want = p.speed * (0.45 if abs(da) > 0.5 else 1.0);
+        if p.flee > 0.0 {
+            p.flee -= dt;
+            want = max(want, 92.0);
+        }
+        if p.pace < want {
+            p.pace = min(want, p.pace + (260.0 if p.flee > 0.0 else 70.0) * dt);
         } else {
-            p.x += dx / dist * stride;
-            p.y += dy / dist * stride;
+            p.pace = max(want, p.pace - 90.0 * dt);
         }
-        if dist > 0.001 {
-            da = Math.atan2(dy, dx) - p.angle;
-            da = Math.atan2(Math.sin(da), Math.cos(da));
-            p.angle += da * (1.0 - Math.exp(-10.0 * dt));
-        }
-        p.phase += p.speed * dt * 0.16;
+        stride = min(dist, p.pace * dt);
+        p.x += dx / dist * stride;
+        p.y += dy / dist * stride;
+        p.phase += p.pace * dt * 0.16;
     }
 }
 
@@ -1193,7 +1348,15 @@ impl Game.set_wanted(level: int) {
         self.helis = [];
     }
     self.map_age = 99.0;
-    self.chasing = self.wanted > 0 or (not self.on_foot and abs(self.speed) > SPEED_LIMIT);
+    if level <= 0 {
+        self.pursuit_left = 0.0;
+        self.pursuit_reason = "";
+        self.officers = [];
+    } elif self.pursuit_left <= 0.0 {
+        self.pursuit_left = PURSUIT_SECONDS;
+        self.pursuit_reason = "wanted";
+    }
+    self.chasing = self.wanted > 0;
 }
 
 impl Game.arrest {
@@ -1203,14 +1366,23 @@ impl Game.arrest {
     self.lives -= 1;
     self.arrests += 1;
     self.wanted = 0;
+    self.pursuit_left = 0.0;
+    self.pursuit_reason = "";
+    self.was_speeding = False;
+    self.officers = [];
     self.helis = [];
     self.heli_timer = 0.0;
     self.weapon = "";
+    self.ammo = 0;
     self.chasing = False;
     for p in self.police {
+        if p.disabled {
+            continue;
+        }
         p.x = p.home_x;
         p.y = p.home_y;
         p.speed = 0.0;
+        p.parked = False;
     }
     st = self.station;
     sx = float((st.col + 1) * TILE) + 21.0;
@@ -1223,6 +1395,7 @@ impl Game.arrest {
         car = self.cars[0];
         car.driving = False;
         car.speed = 0.0;
+        car.damage = 0.0;
         self.car_idx = 0;
     }
     self.on_foot = False;
@@ -1248,7 +1421,16 @@ impl Game.move_helis(dt: float) {
             a = self.people_rng.next() * Math.PI * 2.0;
             hx = max(-120.0, min(WORLD_W + 120.0, self.x + Math.cos(a) * HELI_SPAWN_DIST));
             hy = max(-120.0, min(WORLD_H + 120.0, self.y + Math.sin(a) * HELI_SPAWN_DIST));
-            self.helis.append(Heli(x=hx, y=hy, angle=a + Math.PI, orbit=len(self.helis) * 2.1));
+            self.helis.append(
+                Heli(
+                    x=hx,
+                    y=hy,
+                    angle=a + Math.PI,
+                    vx=-Math.cos(a) * HELI_SPEED * 0.6,
+                    vy=-Math.sin(a) * HELI_SPEED * 0.6,
+                    orbit=len(self.helis) * 2.1,
+                ),
+            );
             self.heli_timer = 1.0;
         } else {
             self.heli_timer -= dt;
@@ -1257,27 +1439,37 @@ impl Game.move_helis(dt: float) {
         self.heli_timer = 0.0;
     }
     for h in self.helis {
-        h.orbit += dt * 0.9;
-        tx = self.x + Math.cos(h.orbit) * 22.0;
-        ty = self.y + Math.sin(h.orbit) * 22.0;
+        h.orbit += dt * 0.8;
+        tx = self.x + Math.cos(h.orbit) * 70.0;
+        ty = self.y + Math.sin(h.orbit) * 70.0;
         dx = tx - h.x;
         dy = ty - h.y;
         dist = Math.sqrt(dx * dx + dy * dy);
-        if dist < 0.001 {
-            continue;
+        wx = 0.0;
+        wy = 0.0;
+        if dist > 0.001 {
+            top = min(HELI_SPEED, 20.0 + dist * 2.0);
+            wx = dx / dist * top - Math.sin(h.orbit) * 56.0;
+            wy = dy / dist * top + Math.cos(h.orbit) * 56.0;
         }
-        top = min(HELI_SPEED, 30.0 + dist * 2.5);
-        if h.speed < top {
-            h.speed = min(top, h.speed + HELI_ACCEL * dt);
-        } else {
-            h.speed = max(top, h.speed - HELI_ACCEL * dt);
+        ax = wx - h.vx;
+        ay = wy - h.vy;
+        need = Math.sqrt(ax * ax + ay * ay);
+        push = HELI_ACCEL * dt;
+        if need > push {
+            ax = ax / need * push;
+            ay = ay / need * push;
         }
-        stride = min(dist, h.speed * dt);
-        h.x += dx / dist * stride;
-        h.y += dy / dist * stride;
-        da = Math.atan2(dy, dx) - h.angle;
-        da = Math.atan2(Math.sin(da), Math.cos(da));
-        h.angle += da * (1.0 - Math.exp(-3.0 * dt));
+        h.vx += ax;
+        h.vy += ay;
+        h.x += h.vx * dt;
+        h.y += h.vy * dt;
+        h.speed = Math.sqrt(h.vx * h.vx + h.vy * h.vy);
+        if h.speed > 5.0 {
+            da = Math.atan2(h.vy, h.vx) - h.angle;
+            da = Math.atan2(Math.sin(da), Math.cos(da));
+            h.angle += da * (1.0 - Math.exp(-3.0 * dt));
+        }
     }
 }
 
@@ -1298,8 +1490,9 @@ impl Game.steal_weapon(k: int) -> bool {
     if not self.running or self.over or k < 0 or k >= len(self.stores) {
         return False;
     }
-    arms = ["pistol", "shotgun", "rifle"];
-    self.weapon = arms[min(len(arms) - 1, self.arrests + self.wanted) % len(arms)];
+    self.weapon = self.store_weapon();
+    self.ammo = 8 if self.weapon == "shotgun" else 12;
+    self.offence("armed robbery");
     self.raise_wanted(2);
     self.message = f"Stole a {self.weapon}!";
     self.message_left = 1.5;
@@ -1315,4 +1508,368 @@ impl Game.use_key -> bool {
         return self.steal_weapon(k);
     }
     return self.toggle_car();
+}
+
+impl Game.pursuit_active -> bool {
+    return self.pursuit_left > 0.0;
+}
+
+impl Game.wreck_mode -> bool {
+    return self.running and not self.over and not self.on_foot and self.wrecked();
+}
+
+impl Game.offence(reason: str) {
+    if not self.running or self.over {
+        return;
+    }
+    if self.pursuit_left <= 0.0 {
+        self.map_age = 99.0;
+        self.grace = max(self.grace, RESPONSE_SECONDS);
+    }
+    self.pursuit_left = PURSUIT_SECONDS;
+    self.pursuit_reason = reason;
+    if self.wanted < 1 {
+        self.wanted = 1;
+    }
+    self.chasing = True;
+}
+
+impl Game.end_pursuit {
+    self.pursuit_left = 0.0;
+    self.pursuit_reason = "";
+    self.wanted = 0;
+    self.helis = [];
+    self.heli_timer = 0.0;
+    self.officers = [];
+    self.chasing = False;
+}
+
+impl Game.wreck_car {
+    if not self.running or self.over {
+        return;
+    }
+    if self.car_idx < 0 or self.car_idx >= len(self.cars) {
+        return;
+    }
+    car = self.cars[self.car_idx];
+    car.damage = 100.0;
+    car.speed = 0.0;
+    if not self.on_foot {
+        self.speed = 0.0;
+        self.steer = 0.0;
+        self.rebound = False;
+    }
+    self.message = "Car wrecked! The police are coming";
+    self.message_left = 3.0;
+    self.offence("wrecked car");
+}
+
+impl Game.hit_things(dt: float) {
+    mine = self.car_id();
+    fade = Math.exp(-3.0 * dt);
+    v = abs(self.speed);
+    driving = not self.on_foot and v > HIT_SPEED;
+    dirn = 1.0 if self.speed >= 0.0 else -1.0;
+    mx = Math.cos(self.angle) * dirn;
+    my = Math.sin(self.angle) * dirn;
+    for o in self.cars {
+        if o.hit_cd > 0.0 {
+            o.hit_cd -= dt;
+        }
+        if o.push_x != 0.0 or o.push_y != 0.0 {
+            nx = o.x + o.push_x * dt;
+            ny = o.y + o.push_y * dt;
+            if o.id != mine and not self.blocked(nx, ny) {
+                o.x = nx;
+                o.y = ny;
+            }
+            o.push_x = o.push_x * fade;
+            o.push_y = o.push_y * fade;
+            if abs(o.push_x) + abs(o.push_y) < 2.0 {
+                o.push_x = 0.0;
+                o.push_y = 0.0;
+            }
+        }
+        if not driving or o.id == mine or o.hit_cd > 0.0 {
+            continue;
+        }
+        rx = self.x - o.x;
+        ry = self.y - o.y;
+        if abs(rx) > 20.0 or abs(ry) > 20.0 {
+            continue;
+        }
+        ca = Math.cos(o.angle);
+        sa = Math.sin(o.angle);
+        if abs(rx * ca + ry * sa) < 16.0 and abs(ry * ca - rx * sa) < 9.5 {
+            if (-rx) * mx + (-ry) * my < 0.0 {
+                continue;
+            }
+            o.hit_cd = 1.2;
+            o.push_x = mx * v * 1.1;
+            o.push_y = my * v * 1.1;
+            if o.driving {
+                o.speed = 0.0;
+            }
+            if self.blocked(o.x + mx * 6.0, o.y + my * 6.0) and not self.rebound {
+                self.bounce = -dirn * max(30.0, BOUNCE * v);
+                self.rebound = True;
+                self.stall = STALL_SECONDS;
+            } else {
+                lose = self.slow(v * 0.3);
+                self.speed -= lose * dirn;
+            }
+            self.message = "You hit a car!";
+            self.message_left = 1.2;
+            self.offence("hit a car");
+            if self.car_idx >= 0 and self.car_idx < len(self.cars) {
+                car = self.cars[self.car_idx];
+                car.damage = min(
+                    100.0, car.damage + max(1.0, HIT_DAMAGE * Math.pow(v / TOP_SPEED, 1.5))
+                );
+                if car.damage >= 100.0 {
+                    self.message = "Car wrecked! The police are coming";
+                    self.message_left = 3.0;
+                    self.offence("wrecked car");
+                }
+            }
+        }
+    }
+    for q in self.people {
+        if q.hit_cd > 0.0 {
+            q.hit_cd -= dt;
+        }
+        if q.push_x != 0.0 or q.push_y != 0.0 {
+            q.x += q.push_x * dt;
+            q.y += q.push_y * dt;
+            q.push_x = q.push_x * fade;
+            q.push_y = q.push_y * fade;
+            if abs(q.push_x) + abs(q.push_y) < 2.0 {
+                q.push_x = 0.0;
+                q.push_y = 0.0;
+            }
+        }
+        if not driving or q.hit_cd > 0.0 {
+            continue;
+        }
+        if Math.hypot(q.x - self.x, q.y - self.y) < CAR_RADIUS + 2.0 {
+            q.hit_cd = 1.5;
+            push = min(140.0, v) * 0.8 + 20.0;
+            q.push_x = mx * push;
+            q.push_y = my * push;
+            self.message = "You hit a person!";
+            self.message_left = 1.2;
+            self.offence("hit a person");
+        }
+    }
+}
+
+impl Game.move_officers(dt: float) {
+    if not self.wreck_mode() or not self.chasing {
+        self.officers = [];
+        return;
+    }
+    if len(self.officers) == 0 {
+        if self.grace > 0.0 or abs(self.speed) >= ARREST_SPEED {
+            return;
+        }
+        best: Police | None = None;
+        best_d = 99999.0;
+        for p in self.police {
+            d = Math.hypot(p.x - self.x, p.y - self.y);
+            if not p.disabled and (p.parked or d < CATCH_RADIUS * 2.0) and d < best_d {
+                best_d = d;
+                best = p;
+            }
+        }
+        if best is None {
+            return;
+        }
+        ca = Math.cos(best.angle);
+        sa = Math.sin(best.angle);
+        for side in [-1.0, 1.0] {
+            self.officers.append(
+                Officer(
+                    x=best.x - sa * 8.0 * side,
+                    y=best.y + ca * 8.0 * side,
+                    angle=best.angle,
+                    side=side,
+                ),
+            );
+        }
+        self.officer_time = 0.0;
+        self.message = "Officers are coming to arrest you";
+        self.message_left = 2.5;
+        return;
+    }
+    self.officer_time += dt;
+    ha = Math.cos(self.angle);
+    hb = Math.sin(self.angle);
+    arrived = 0;
+    for o in self.officers {
+        tx = self.x - hb * OFFICER_REACH * o.side;
+        ty = self.y + ha * OFFICER_REACH * o.side;
+        dx = tx - o.x;
+        dy = ty - o.y;
+        dist = Math.sqrt(dx * dx + dy * dy);
+        if dist < 1.5 {
+            arrived += 1;
+            da = Math.atan2(self.y - o.y, self.x - o.x) - o.angle;
+            da = Math.atan2(Math.sin(da), Math.cos(da));
+            o.angle += da * (1.0 - Math.exp(-8.0 * dt));
+            continue;
+        }
+        pace = max(OFFICER_SPEED, dist / max(0.2, 6.0 - self.officer_time));
+        stride = min(dist, pace * dt);
+        o.x += dx / dist * stride;
+        o.y += dy / dist * stride;
+        da = Math.atan2(dy, dx) - o.angle;
+        da = Math.atan2(Math.sin(da), Math.cos(da));
+        o.angle += da * (1.0 - Math.exp(-8.0 * dt));
+        o.phase += pace * dt * 0.16;
+    }
+    if arrived > 0 and self.officer_time >= ARREST_WALK {
+        self.arrest();
+        self.grace = GRACE_SECONDS * 2.0;
+    }
+}
+
+impl Game.store_weapon -> str {
+    arms = ["pistol", "shotgun", "rifle"];
+    return arms[min(len(arms) - 1, self.arrests + self.wanted) % len(arms)];
+}
+
+impl Game.can_fire -> bool {
+    return self.running and not self.over and self.weapon != "" and self.ammo > 0;
+}
+
+impl Game.shot_reach(tx: float, ty: float, rad: float) -> float {
+    dx = tx - self.x;
+    dy = ty - self.y;
+    d = Math.sqrt(dx * dx + dy * dy);
+    if d > SHOT_RANGE or d < 0.001 {
+        return -1.0;
+    }
+    ca = Math.cos(self.angle);
+    sa = Math.sin(self.angle);
+    along = dx * ca + dy * sa;
+    if along <= 0.0 {
+        return -1.0;
+    }
+    side = abs(dy * ca - dx * sa);
+    if Math.atan2(side, along) <= SHOT_ARC or side <= rad {
+        return d;
+    }
+    return -1.0;
+}
+
+impl Game.fire -> bool {
+    if not self.can_fire() {
+        return False;
+    }
+    self.ammo -= 1;
+    self.shots += 1;
+    ca = Math.cos(self.angle);
+    sa = Math.sin(self.angle);
+    mine = self.car_id();
+    best = SHOT_RANGE + 1.0;
+    kind = "";
+    idx = -1;
+    for i in range(len(self.cars)) {
+        c = self.cars[i];
+        if c.id == mine {
+            continue;
+        }
+        d = self.shot_reach(c.x, c.y, CAR_RADIUS);
+        if d >= 0.0 and d < best {
+            best = d;
+            kind = "car";
+            idx = i;
+        }
+    }
+    for i in range(len(self.police)) {
+        p = self.police[i];
+        d = self.shot_reach(p.x, p.y, CAR_RADIUS);
+        if d >= 0.0 and d < best {
+            best = d;
+            kind = "police";
+            idx = i;
+        }
+    }
+    for i in range(len(self.people)) {
+        q = self.people[i];
+        d = self.shot_reach(q.x, q.y, FOOT_RADIUS);
+        if d >= 0.0 and d < best {
+            best = d;
+            kind = "person";
+            idx = i;
+        }
+    }
+    self.message = "Shots fired!";
+    if kind == "car" {
+        c = self.cars[idx];
+        c.damage = min(100.0, c.damage + 15.0);
+        c.push_x = ca * 30.0;
+        c.push_y = sa * 30.0;
+        if c.driving {
+            c.speed = 0.0;
+        }
+        self.message = "You shot a car!";
+    } elif kind == "police" {
+        p = self.police[idx];
+        p.hits += 1;
+        self.message = "You shot a police car!";
+        if p.hits >= POLICE_HITS {
+            if not p.disabled {
+                self.message = "Police car disabled!";
+            }
+            p.disabled = True;
+            p.speed = 0.0;
+            p.parked = False;
+        }
+    } elif kind == "person" {
+        q = self.people[idx];
+        q.flee = FLEE_SECONDS;
+        q.hit_cd = 1.5;
+        q.push_x = ca * 45.0;
+        q.push_y = sa * 45.0;
+        t = self.corner(q.ci, q.ri, q.sx, q.sy);
+        if (t.x - q.x) * (self.x - q.x) + (t.y - q.y) * (self.y - q.y) > 0.0 {
+            (q.ci, q.pci) = (q.pci, q.ci);
+            (q.ri, q.pri) = (q.pri, q.ri);
+            (q.sx, q.psx) = (q.psx, q.sx);
+            (q.sy, q.psy) = (q.psy, q.sy);
+        }
+        self.message = "You shot at a person! They ran";
+    }
+    if kind != "" {
+        self.hits += 1;
+    }
+    self.message_left = 1.2;
+    self.shot_left = SHOT_FLASH;
+    self.shot_x = self.x;
+    self.shot_y = self.y;
+    self.shot_angle = self.angle;
+    self.shot_len = best if kind != "" else SHOT_RANGE;
+    level = min(MAX_WANTED, self.wanted + 1);
+    self.offence("shots fired");
+    self.set_wanted(level);
+    return True;
+}
+
+impl Game.prompt -> str {
+    if not self.running or self.over {
+        return "";
+    }
+    parts: list[str] = [];
+    if not self.on_foot {
+        parts.append("Press E to get out");
+    } elif self.near_store() >= 0 {
+        parts.append(f"Press E to take the {self.store_weapon()}");
+    } elif self.near_car() >= 0 {
+        parts.append("Press E to get in");
+    }
+    if self.can_fire() {
+        parts.append("Press F to fire");
+    }
+    return "  ·  ".join(parts);
 }

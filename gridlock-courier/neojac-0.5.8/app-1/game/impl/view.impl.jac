@@ -17,7 +17,8 @@ impl snapshot -> any {
     o = plain();
     js_set_item(o, "x", g.x);
     js_set_item(o, "y", g.y);
-    js_set_item(o, "speed", abs(g.speed));
+    js_set_item(o, "speed", g.speed);
+    js_set_item(o, "damage", g.damage());
     js_set_item(o, "velocity", g.speed);
     js_set_item(o, "angle", g.angle);
     js_set_item(o, "heading", g.angle);
@@ -35,7 +36,17 @@ impl snapshot -> any {
     js_set_item(o, "collisions", g.collisions);
     js_set_item(o, "pickup", point_of(g.pickup));
     js_set_item(o, "target", point_of(g.target));
-    js_set_item(o, "police", js_array([point_of(Point(x=p.x, y=p.y)) for p in g.police]));
+    cops: list[any] = [];
+    for p in g.police {
+        po = point_of(Point(x=p.x, y=p.y));
+        js_set_item(po, "disabled", p.disabled);
+        js_set_item(po, "hits", p.hits);
+        cops.append(po);
+    }
+    js_set_item(o, "police", js_array(cops));
+    js_set_item(o, "shots", g.shots);
+    js_set_item(o, "ammo", g.ammo if g.weapon != "" else 0);
+    js_set_item(o, "hits", g.hits);
     js_set_item(o, "speedLimit", SPEED_LIMIT);
     js_set_item(o, "chasing", g.chasing);
     sync_sound();
@@ -59,6 +70,7 @@ impl snapshot -> any {
         js_set_item(co, "y", car.y);
         js_set_item(co, "heading", car.angle);
         js_set_item(co, "speed", abs(car.speed));
+        js_set_item(co, "damage", car.damage);
         js_set_item(co, "occupied", car.id == cid or car.driving);
         js_set_item(co, "player", car.id == cid);
         js_set_item(co, "driving", car.driving);
@@ -67,6 +79,7 @@ impl snapshot -> any {
     js_set_item(o, "cars", js_array(cars));
     js_set_item(o, "carrying", g.carrying());
     js_set_item(o, "cameraMode", cam.mode);
+    js_set_item(o, "viewTarget", cam.view if cam.mode == "view" else JsNull);
     js_set_item(o, "cameraDistance", camera_distance(cam, g));
     js_set_item(o, "people", js_array([point_of(Point(x=q.x, y=q.y)) for q in g.people]));
     js_set_item(o, "wanted", g.wanted);
@@ -83,6 +96,13 @@ impl snapshot -> any {
     js_set_item(o, "stores", js_array(stores));
     js_set_item(o, "station", point_of(Point(x=g.station.x, y=g.station.y)));
     js_set_item(o, "weapon", JsNull if g.weapon == "" else g.weapon);
+    pur = plain();
+    active = g.pursuit_active() and g.running and not g.over;
+    js_set_item(pur, "active", active);
+    js_set_item(pur, "reason", g.pursuit_reason if active else JsNull);
+    js_set_item(pur, "secondsLeft", g.pursuit_left if active else JsNull);
+    js_set_item(o, "pursuit", pur);
+    js_set_item(o, "officers", js_array([point_of(Point(x=f.x, y=f.y)) for f in g.officers]));
     return o;
 }
 
@@ -152,6 +172,14 @@ impl press(key: any, ms: float) {
     }
 }
 
+impl fire_weapon {
+    if game.fire() {
+        play_shot();
+        sync_sound();
+        draw();
+    }
+}
+
 impl debug_pickup {
     if game.pickup is None {
         return;
@@ -161,8 +189,23 @@ impl debug_pickup {
 }
 
 impl toggle_camera {
-    cam.mode = "chase" if cam.mode == "first" else "first";
-    update_camera(cam, game, 0.0, True);
+    if cam.mode == "view" {
+        set_view(cam, game, "");
+    } else {
+        cam.mode = "chase" if cam.mode == "first" else "first";
+        update_camera(cam, game, 0.0, True);
+    }
+    draw();
+}
+
+impl debug_view(kind: any) {
+    set_view(cam, game, str(js_global("String")(kind)));
+    draw();
+}
+
+impl debug_crash {
+    game.wreck_car();
+    sync_sound();
     draw();
 }
 
@@ -209,6 +252,10 @@ impl set_key(key: str, down: bool) -> bool {
         if down {
             toggle_car();
         }
+    } elif key == "f" or key == "F" {
+        if down {
+            fire_weapon();
+        }
     } elif key == "c" or key == "C" {
         if down {
             toggle_camera();
@@ -228,7 +275,7 @@ impl on_key(e: any, down: bool) {
         return;
     }
     kname = str(e.key);
-    if e.repeat and (kname == "e" or kname == "E" or kname == "c" or kname == "C") {
+    if e.repeat and kname.lower() in ["e", "c", "f"] {
         e.preventDefault();
         return;
     }
@@ -257,6 +304,7 @@ impl frame(ts: float) {
     clock += dt;
     real_dt = dt;
     game.turn_left = FRAME_TURN;
+    game.slow_left = FRAME_SLOW * TOP_SPEED;
     while dt > 0.0 {
         part = min(dt, 1.0 / 120.0);
         game.step(part, keys);
@@ -265,7 +313,14 @@ impl frame(ts: float) {
     check_end();
     sync_sound();
     update_camera(cam, game, real_dt, False);
-    if (game.running and not game.over) or clock - last_draw >= 0.15 or hud_state() != hud_key {
+    if game.running and not game.over {
+        pace(real_dt);
+    }
+    if fit_canvas()
+        or (game.running and not game.over)
+        or clock - last_draw >= 0.15
+        or hud_state() != hud_key
+    {
         draw();
     }
     js_global("requestAnimationFrame")(frame);
@@ -274,141 +329,218 @@ impl frame(ts: float) {
 impl hud_state -> str {
     tl = int(Math.floor(game.time_left() + 0.999));
     msg = game.message if game.message_left > 0.0 else "";
-    return f"{game.score}|{tl}|{game.deliveries}|{game.lives}|{int(abs(game.speed))}|{game.chasing}|{game.pickup is None}|{game.target is None}|{msg}|{game.running}|{game.over}|{game.on_foot}|{game.near_car() >= 0}|{game.wanted}|{game.weapon}|{game.near_store()}";
+    return f"{game.score}|{tl}|{game.deliveries}|{game.lives}|{int(abs(game.speed))}|{game.chasing}|{game.pickup is None}|{game.target is None}|{msg}|{game.running}|{game.over}|{game.on_foot}|{game.near_car() >= 0}|{game.wanted}|{game.weapon}|{game.near_store()}|{int(game.damage())}|{int(game.pursuit_left)}|{game.pursuit_reason}|{len(game.officers)}|{game.ammo}|{game.prompt()}";
 }
 
 impl draw {
-    if ctx is None {
-        return;
-    }
     key = hud_state();
-    dirty = key != hud_key;
-    if dirty {
+    if key != hud_key {
         hud_key = key;
-        ctx.clearRect(0, 0, WIDTH, HEIGHT);
-        draw_hud();
-        if not game.running and not game.over {
-            draw_overlay(
-                "Gridlock Courier",
-                "Press Enter or the Start button to begin",
-                "Arrows drive. E: get in or out. Shift: run. C: camera. Mind the speed limit.",
-            );
-        } elif game.over {
-            draw_overlay(
-                "Round over",
-                f"Score {game.score}  -  {game.deliveries} deliveries",
-                "Press Enter or the Start button to play again",
-            );
-        }
+        update_hud();
     }
     blink = game.grace > 0.0 and int(clock * 10.0) % 2 == 0;
-    frac = 54.0 / HEIGHT;
-    if not game.running or game.over {
-        frac = 54.0 / HEIGHT;
-    } elif game.message_left > 0.0 and game.message != "" {
-        frac = 84.0 / HEIGHT;
-    }
     last_draw = clock;
     draw_minimap();
-    render(game, cam, clock, hud_cv, dirty, frac, not blink);
+    render(game, cam, clock, not blink);
 }
 
-impl draw_hud {
-    c = ctx;
-    c.fillStyle = "rgba(10,12,16,0.72)";
-    c.fillRect(0, 0, WIDTH, 30);
-    c.font = "bold 15px sans-serif";
-    c.textAlign = "left";
-    c.textBaseline = "middle";
-    c.fillStyle = "#ffffff";
-    tl = int(Math.floor(game.time_left() + 0.999));
-    c.fillText(f"Score {game.score}", 12, 15);
-    c.fillText(f"Time {tl}", 140, 15);
-    c.fillText(f"Delivered {game.deliveries}/{MAX_DELIVERIES}", 240, 15);
-    c.fillText("Lives", 420, 15);
+impl fit_canvas -> bool {
+    if game_cv is None {
+        return False;
+    }
+    win = js_global("window");
+    dpr = float(win.devicePixelRatio or 1.0);
+    if dpr > 2.0 {
+        dpr = max(2.0, dpr * 0.7);
+    }
+    w = int(Math.ceil(float(game_cv.clientWidth) * dpr * res_scale));
+    h = int(Math.ceil(float(game_cv.clientHeight) * dpr * res_scale));
+    if w < 1 or h < 1 {
+        return False;
+    }
+    if int(game_cv.width) == w and int(game_cv.height) == h {
+        return False;
+    }
+    game_cv.width = w;
+    game_cv.height = h;
+    return True;
+}
+
+impl on_resize {
+    if fit_canvas() {
+        draw();
+    }
+}
+
+impl mk(parent: any, cls: str, text: str) -> any {
+    el = js_global("document").createElement("div");
+    el.className = cls;
+    if text != "" {
+        el.textContent = text;
+    }
+    parent.appendChild(el);
+    return el;
+}
+
+impl stat(parent: any, name: str, label: str) -> any {
+    box = mk(parent, "hud-stat", "");
+    mk(box, "hud-label", label);
+    val = mk(box, "hud-value", "");
+    hud_el[name] = val;
+    return val;
+}
+
+impl set_text(name: str, text: str) {
+    el = hud_el[name];
+    if str(el.textContent) != text {
+        el.textContent = text;
+    }
+}
+
+impl set_class(name: str, cls: str) {
+    el = hud_el[name];
+    if str(el.className) != cls {
+        el.className = cls;
+    }
+}
+
+impl build_hud {
+    doc = js_global("document");
+    old = doc.querySelector("[data-testid=hud]");
+    if old {
+        old.remove();
+    }
+    hroot = doc.createElement("div");
+    hroot.className = "hud";
+    hroot.setAttribute("data-testid", "hud");
+    hud_el["root"] = hroot;
+    top = mk(hroot, "hud-top hud-card", "");
+    stat(top, "score", "Score");
+    stat(top, "time", "Time");
+    stat(top, "packs", "Delivered");
+    lives = stat(top, "lives", "Lives");
     for i in range(START_LIVES) {
-        c.fillStyle = "#ff4d5e" if i < game.lives else "#555a63";
-        c.beginPath();
-        c.arc(475 + i * 20, 15, 7, 0, Math.PI * 2);
-        c.fill();
+        hud_el[f"life{i}"] = mk(lives, "hud-pip", "");
     }
-    if game.running and not game.over {
-        c.font = "14px sans-serif";
-        c.fillStyle = "rgba(10,12,16,0.6)";
-        c.fillRect(0, 30, 360, 22);
-        c.fillStyle = "#ffffff";
-        hint = "E: get out   C: camera";
-        if game.near_store() >= 0 {
-            hint = "E: steal a weapon from the gun shop";
-        } elif game.on_foot {
-            hint = "E: get in this car   Shift: run   C: camera"
-                if game.near_car() >= 0
-                else "On foot   Shift: run   C: camera";
-        }
-        c.fillText(hint, 12, 41);
-        c.font = "bold 15px sans-serif";
-    }
-    c.fillStyle = "rgba(10,12,16,0.6)";
-    c.fillRect(366, 30, 300, 22);
-    c.font = "bold 14px sans-serif";
-    c.fillStyle = "#ffffff";
-    c.fillText("Wanted", 374, 41);
+    hud_el["toast"] = mk(hroot, "hud-toast", "");
+    right = mk(hroot, "hud-right", "");
+    wcard = mk(right, "hud-card hud-wanted", "");
+    hud_el["wanted_card"] = wcard;
+    mk(wcard, "hud-label", "Wanted");
+    stars = mk(wcard, "hud-stars", "");
     for i in range(MAX_WANTED) {
-        lit = i < game.wanted;
-        c.fillStyle = "#ffcf33" if lit else "#4a4f58";
-        cx = 446 + i * 20;
-        c.beginPath();
-        for j in range(10) {
-            rr = 8.0 if j % 2 == 0 else 3.5;
-            aa = -Math.PI / 2 + j * Math.PI / 5;
-            if j == 0 {
-                c.moveTo(cx + Math.cos(aa) * rr, 41 + Math.sin(aa) * rr);
-            } else {
-                c.lineTo(cx + Math.cos(aa) * rr, 41 + Math.sin(aa) * rr);
-            }
-        }
-        c.closePath();
-        c.fill();
+        hud_el[f"star{i}"] = mk(stars, "hud-star", "★");
     }
-    c.fillStyle = "#ff8a6a" if game.weapon != "" else "#9aa0aa";
-    c.fillText("Armed: " + game.weapon if game.weapon != "" else "Unarmed", 552, 41);
-    c.font = "bold 15px sans-serif";
-    shown = int(abs(game.speed));
-    over_limit = abs(game.speed) > SPEED_LIMIT;
-    c.fillStyle = "#ff5a4a" if over_limit else "#9be59b";
-    c.fillText(f"Speed {shown} / limit {int(SPEED_LIMIT)}", 560, 15);
-    if game.chasing {
-        c.fillStyle = "#ff5a4a";
-        c.fillText("POLICE CHASE!", 800, 15);
-    } elif game.pickup is None and game.target is not None {
-        c.fillStyle = "#f2c230";
-        c.fillText("Carrying package", 800, 15);
-    }
-    if game.message_left > 0.0 and game.message != "" {
-        c.font = "bold 22px sans-serif";
-        c.textAlign = "center";
-        c.fillStyle = "rgba(0,0,0,0.6)";
-        c.fillRect(WIDTH / 2 - 170, 44, 340, 36);
-        c.fillStyle = "#ffffff";
-        c.fillText(game.message, WIDTH / 2, 62);
-    }
+    hud_el["status"] = mk(right, "hud-card hud-status", "");
+    bottom = mk(hroot, "hud-bottom", "");
+    wp = mk(bottom, "hud-card hud-weapon", "");
+    mk(wp, "hud-label", "Weapon");
+    hud_el["weapon"] = mk(wp, "hud-value", "");
+    sp = mk(bottom, "hud-card hud-speed", "");
+    mk(sp, "hud-label", "Speed");
+    row = mk(sp, "hud-speed-row", "");
+    hud_el["speed"] = mk(row, "hud-value hud-big", "0");
+    hud_el["limit"] = mk(row, "hud-unit", f"limit {int(SPEED_LIMIT)}");
+    bar = mk(sp, "hud-bar", "");
+    hud_el["bar"] = mk(bar, "hud-bar-fill", "");
+    tick = mk(bar, "hud-bar-tick", "");
+    tick.style.left = f"{int(100.0 * SPEED_LIMIT / TOP_SPEED)}%";
+    drow = mk(sp, "hud-damage-row", "");
+    mk(drow, "hud-label", "Damage");
+    hud_el["dmg_text"] = mk(drow, "hud-unit", "0%");
+    dbar = mk(sp, "hud-bar hud-bar-thin", "");
+    hud_el["dmg"] = mk(dbar, "hud-bar-fill hud-dmg", "");
+    hud_el["hint"] = mk(hroot, "hud-hint", "");
+    pr = mk(hroot, "hud-prompt", "");
+    pr.setAttribute("data-testid", "prompt");
+    pr.setAttribute("role", "status");
+    pr.hidden = True;
+    hud_el["prompt"] = pr;
+    banner = mk(hroot, "hud-banner", "");
+    hud_el["banner"] = banner;
+    hud_el["b_title"] = mk(banner, "hud-banner-title", "");
+    hud_el["b_line1"] = mk(banner, "hud-banner-line", "");
+    hud_el["b_line2"] = mk(banner, "hud-banner-sub", "");
+    doc.body.appendChild(hroot);
 }
 
-impl draw_overlay(title: str, line1: str, line2: str) {
-    c = ctx;
-    c.fillStyle = "rgba(8,10,14,0.66)";
-    c.fillRect(0, 0, WIDTH, HEIGHT);
-    c.textAlign = "center";
-    c.textBaseline = "middle";
-    c.fillStyle = "#f2c230";
-    c.font = "bold 44px sans-serif";
-    c.fillText(title, WIDTH / 2, HEIGHT / 2 - 50);
-    c.fillStyle = "#ffffff";
-    c.font = "20px sans-serif";
-    c.fillText(line1, WIDTH / 2, HEIGHT / 2 + 5);
-    c.fillStyle = "#c9ccd1";
-    c.font = "16px sans-serif";
-    c.fillText(line2, WIDTH / 2, HEIGHT / 2 + 40);
+impl update_hud {
+    if "root" not in hud_el {
+        return;
+    }
+    g = game;
+    live = g.running and not g.over;
+    set_class("root", "hud hud-live" if live else ("hud hud-over" if g.over else "hud hud-idle"));
+    tl = int(Math.floor(g.time_left() + 0.999));
+    secs = tl % 60;
+    set_text("score", str(g.score));
+    set_text("time", f"{tl // 60}:{'0' if secs < 10 else ''}{secs}");
+    set_class("time", "hud-value hud-bad" if live and tl <= 15 else "hud-value");
+    set_text("packs", f"{g.deliveries}/{MAX_DELIVERIES}");
+    for i in range(START_LIVES) {
+        set_class(f"life{i}", "hud-pip hud-on" if i < g.lives else "hud-pip");
+    }
+    hud_el["lives"].setAttribute("aria-label", f"{g.lives} lives");
+    for i in range(MAX_WANTED) {
+        set_class(f"star{i}", "hud-star hud-on" if i < g.wanted else "hud-star");
+    }
+    set_class(
+        "wanted_card", "hud-card hud-wanted hud-hot" if g.wanted > 0 else "hud-card hud-wanted"
+    );
+    hud_el["wanted_card"].setAttribute("aria-label", f"Wanted level {g.wanted}");
+    if g.chasing {
+        why = f": {g.pursuit_reason}" if g.pursuit_reason != "" else "";
+        set_text("status", f"Police in pursuit{why} · {int(Math.ceil(g.pursuit_left))}s");
+        set_class("status", "hud-card hud-status hud-alert");
+    } elif g.pickup is None and g.target is not None {
+        set_text("status", "Deliver the package");
+        set_class("status", "hud-card hud-status hud-carry");
+    } else {
+        set_text("status", "Find the package");
+        set_class("status", "hud-card hud-status");
+    }
+    set_text(
+        "weapon",
+        f"{g.weapon[0].upper() + g.weapon[1:]} · {g.ammo}" if g.weapon != "" else "Unarmed",
+    );
+    set_class("weapon", "hud-value hud-armed" if g.weapon != "" else "hud-value hud-dim");
+    spd = abs(g.speed);
+    over_limit = spd > SPEED_LIMIT and not g.on_foot;
+    set_text("speed", str(int(spd)));
+    set_class("speed", "hud-value hud-big hud-bad" if over_limit else "hud-value hud-big");
+    set_text("limit", "on foot" if g.on_foot else f"limit {int(SPEED_LIMIT)}");
+    set_class("bar", "hud-bar-fill hud-bad" if over_limit else "hud-bar-fill");
+    hud_el["bar"].style.width = f"{int(min(100.0, 100.0 * spd / TOP_SPEED))}%";
+    dmg = int(g.damage());
+    set_text("dmg_text", "wrecked" if dmg >= 100 else f"{dmg}%");
+    set_class("dmg", "hud-bar-fill hud-dmg hud-bad" if dmg >= 60 else "hud-bar-fill hud-dmg");
+    hud_el["dmg"].style.width = f"{dmg}%";
+    if g.message_left > 0.0 and g.message != "" and live {
+        set_text("toast", g.message);
+        set_class("toast", "hud-toast hud-show");
+    } else {
+        set_class("toast", "hud-toast");
+    }
+    hint = "Shift  run   ·   C  camera" if g.on_foot else "Arrows  drive   ·   C  camera";
+    ptxt = g.prompt();
+    set_text("prompt", ptxt);
+    hud_el["prompt"].hidden = ptxt == "";
+    set_text("hint", hint);
+    if live {
+        set_class("banner", "hud-banner");
+    } elif g.over {
+        set_text("b_title", "Round over");
+        set_text("b_line1", f"Score {g.score}  ·  {g.deliveries} deliveries");
+        set_text("b_line2", "Press Enter to play again");
+        set_class("banner", "hud-banner hud-show");
+    } else {
+        set_text("b_title", "Gridlock Courier");
+        set_text("b_line1", "Press Enter to start a round");
+        set_text(
+            "b_line2", "Arrows drive  ·  E in or out of a car  ·  F fire  ·  Shift run  ·  C camera"
+        );
+        set_class("banner", "hud-banner hud-show");
+    }
 }
 
 impl install(canvas: any, seed: int, round_end: any, submit: any) {
@@ -416,15 +548,18 @@ impl install(canvas: any, seed: int, round_end: any, submit: any) {
     on_round_end = plain();
     js_set_item(on_round_end, "end", round_end);
     on_submit = submit;
-    hud_cv = js_global("document").createElement("canvas");
-    hud_cv.width = int(WIDTH);
-    hud_cv.height = int(HEIGHT);
-    ctx = hud_cv.getContext("2d");
+    game_cv = canvas;
     hud_key = "";
+    build_hud();
     mini_cv = js_global("document").querySelector("[data-testid=minimap]");
     build_minimap();
+    fit_canvas();
     if init_gl(canvas) {
         build_city(game);
+    }
+    if soft_gl {
+        res_scale = 0.75;
+        fit_canvas();
     }
     update_camera(cam, game, 0.0, True);
     api = plain();
@@ -442,12 +577,16 @@ impl install(canvas: any, seed: int, round_end: any, submit: any) {
     );
     js_set_item(api, "debugPickup", lambda { debug_pickup(); });
     js_set_item(api, "debugWanted", lambda (n: any) { debug_wanted(n); });
+    js_set_item(api, "debugCrash", lambda { debug_crash(); });
+    js_set_item(api, "debugView", lambda (kind: any) { debug_view(kind); });
+    js_set_item(api, "sceneStats", lambda -> any { return scene_stats(game); });
     js_set_item(api, "submitScore", lambda (n: any) -> any { return submit_score(n); });
     doc = js_global("document");
     doc.addEventListener("keydown", lambda (e: any) { on_key(e, True); });
     doc.addEventListener("keyup", lambda (e: any) { on_key(e, False); });
     doc.addEventListener("pointerdown", lambda (e: any) { unlock_audio(); });
     doc.addEventListener("click", lambda (e: any) { unlock_audio(); });
+    js_global("window").addEventListener("resize", lambda (e: any) { on_resize(); });
     js_set_item(js_global("window"), "game", api);
     draw();
     js_global("requestAnimationFrame")(frame);
@@ -574,7 +713,8 @@ impl draw_minimap {
     c.fillStyle = "rgba(255,255,255,0.16)";
     c.beginPath();
     c.moveTo(cam.x * s, cam.z * s);
-    for (fwd, lat) in [(900.0, 620.0), (900.0, -620.0)] {
+    wide = 900.0 * Math.tan(FOV / 2.0) * view_aspect;
+    for (fwd, lat) in [(900.0, wide), (900.0, -wide)] {
         c.lineTo((cam.x + ch * fwd - sh * lat) * s, (cam.z + sh * fwd + ch * lat) * s);
     }
     c.closePath();
@@ -595,6 +735,10 @@ impl draw_minimap {
     for q in game.people {
         c.fillStyle = "#7dff9a";
         c.fillRect(q.x * s - 1.5, q.y * s - 1.5, 3, 3);
+    }
+    for f in game.officers {
+        c.fillStyle = "#9db8ff";
+        c.fillRect(f.x * s - 1.5, f.y * s - 1.5, 3, 3);
     }
     mine = game.car_id();
     for car in game.cars {
@@ -645,4 +789,26 @@ impl draw_minimap {
     c.closePath();
     c.fill();
     c.stroke();
+}
+
+impl pace(dt: float) {
+    pace_frames += 1;
+    if pace_frames <= 0 {
+        pace_time = 0.0;
+        return;
+    }
+    pace_time += dt;
+    if pace_frames < 8 {
+        return;
+    }
+    rate = float(pace_frames) / max(0.001, pace_time);
+    pace_frames = 0;
+    pace_time = 0.0;
+    if rate < 21.0 and res_scale > 0.62 {
+        res_scale = max(0.62, res_scale - 0.07);
+        pace_frames = -2;
+    } elif rate > 45.0 and res_scale < 1.0 {
+        res_scale = min(1.0, res_scale + 0.07);
+        pace_frames = -2;
+    }
 }

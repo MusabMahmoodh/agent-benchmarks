@@ -1,4 +1,4 @@
-# Gridlock Courier: results through milestone 3
+# Gridlock Courier: results through milestone 4
 
 Gridlock Courier is an original top-down city courier game in the browser, with accounts and a leaderboard. A headless coding agent built it from scratch in each stack and then extended it, one session per change request, each continuing the app the previous one left. Every number is measured by the harness from outside the agent. Cost is Claude Code's own API-equivalent estimate in USD; nothing was billed (the sessions ran on a subscription). A milestone's minutes and cost are the sum of its sessions; its checks and size are the app as the last session left it.
 
@@ -46,3 +46,20 @@ Model `claude-opus-5-5`.
 | Checks, through the public URL | 50/50 | 50/50 | 50/50 | 50/50 | 50/50 | 50/50 |
 | Restart proof | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 |
 | Lines of code | 3,245 | 2,515 | 3,665 | 5,716 | 4,092 | 4,299 |
+
+## Milestone 4: six change requests: full screen and UI; realistic people and cars; a realistic city; driving physics; pursuits and arrests; weapons. One app per stack: app-1 only, app-2 and app-3 stay as milestone 3 left them
+
+Model `claude-fable-5-2`.
+
+| | `nextjs-16.5.0/app-1` | `neojac-0.5.8/app-1` |
+|---|---|---|
+| Sessions | 6 finished | 2 crashed, 4 finished |
+| Wall minutes | 182.8 | 199.1 |
+| Cost (USD) | 29.77 | 29.07 |
+| Output tokens | 317,456 | 305,034 |
+| Checks, local | 69/69 | 69/69 |
+| Checks, through the public URL | 69/69 | 69/69 |
+| Restart proof | 2/2 | 2/2 |
+| Lines of code | 6,193 | 10,147 |
+
+`neojac-0.5.8/app-1`: the subscription's 5-hour usage limit ended its first two sessions (changes 7 and 8, recorded as crashed); the chain resumed after the reset.

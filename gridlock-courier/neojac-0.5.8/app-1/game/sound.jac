@@ -18,3 +18,4 @@ def build_graph -> bool;
 def update_sound(moving: bool, speed: float, chasing: bool, live: bool);
 def engine_playing -> bool;
 def siren_playing -> bool;
+def play_shot;

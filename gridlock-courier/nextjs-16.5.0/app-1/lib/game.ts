@@ -1,5 +1,6 @@
 // Gridlock Courier game engine. Drawn in 3D with WebGL (2D canvas fallback), no external assets.
 import { Renderer3D, type Vec3 } from "./render3d";
+import { WHEEL_R, type CarKind } from "./models";
 import { SoundEngine } from "./sound";
 
 export const W = 960; // canvas size in pixels
@@ -22,13 +23,20 @@ export const ROUND_SECONDS = 120;
 export const START_LIVES = 3;
 export const MAX_DELIVERIES = 30;
 export const SPEED_LIMIT = 170; // px/s
-const MAX_SPEED = 260;
+const MAX_SPEED = 260; // top speed: where the engine's pull and the drag balance
 const MAX_REVERSE = 110;
-const ACCEL = 220;
-const BRAKE = 420;
-const REVERSE_ACCEL = 160;
-const FRICTION = 120;
-const TURN_RATE = 2.4; // rad/s at full steering
+const ACCEL_TIME = 1.4; // s: the engine's pull falls off with speed, so speed nears the top as 1 - exp(-t / ACCEL_TIME)
+const REVERSE_TIME = 0.8;
+const BRAKE = 360; // px/s^2
+const ROLL_DRAG = 22; // px/s^2: rolling resistance when coasting
+const AIR_DRAG = 0.3; // 1/s: drag that grows with speed when coasting
+const TURN_RATE = 2.4; // rad/s at full steering and low speed
+const TURN_FAST = 0.42; // share of the turn rate left at top speed (a wider circle)
+const BOUNCE_SPEED = 30; // hitting something faster than this bounces the car back and damages it
+const RESTITUTION = 0.32; // share of the speed the car bounces back with
+const STUN_SECONDS = 0.3; // the engine cuts out for a moment after a crash
+const DAMAGE_PER_SPEED = 0.14; // damage per px/s of impact speed above BOUNCE_SPEED
+export const MAX_DAMAGE = 100;
 const STEER_RAMP = 6; // how fast the steering input reaches full lock (per second)
 const MAX_FRAME_DT = 1 / 15; // the most simulated movement one animation frame may carry (s)
 const SUB_STEP = 1 / 240;
@@ -48,7 +56,7 @@ const GRACE_SECONDS = 1.5;
 
 export type Key = "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Shift";
 const KEYS: Key[] = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Shift"];
-type Action = "e" | "c";
+type Action = "e" | "c" | "f";
 
 // on foot
 const WALK_SPEED = 60;
@@ -75,20 +83,69 @@ const WANTED_SEEN_DIST = 450;
 const WANTED_HEAT_SECONDS = 15; // fleeing a police car this long raises the wanted level by one
 const ARREST_GRACE = 3;
 const HELI_SPEED = 300;
-const HELI_ORBIT = 26;
+const HELI_ACCEL = 240; // px/s^2: helicopters have momentum too
+const HELI_ORBIT = 34; // radius of the circle they fly around the player
+const HELI_ORBIT_RATE = 1.5; // rad/s around that circle (about 50 px/s: never hovering in place)
 const HELI_SPAWN_DIST = 650;
 const STORE_DIST = 30;
 const STORE_COOLDOWN = 20;
 const WEAPONS = ["pistol", "shotgun", "smg"];
+const AMMO: Record<string, number> = { pistol: 8, shotgun: 6, smg: 24 }; // rounds a weapon from the store comes with
+const SHOT_RANGE = 200;
+const SHOT_CONE = (15 * Math.PI) / 180; // a shot hits what is within this angle of the player's heading
+const SHOT_GAP = 0.1; // seconds between shots
+const POLICE_HITS = 3; // shots that put a police car out of action
+const SHOT_STALL = 1.2; // a police car that is hit brakes for this long
+const FLEE_SECONDS = 6;
+const TRACER_SECONDS = 0.12;
+// pursuits
+const PURSUIT_SECONDS = 60; // a pursuit lasts this long after the last offence
+const DEPLOY_DIST = 90; // a police car this close to a wrecked car stops and its officers get out
+const OFFICER_SPEED = 26; // walking up to the wreck
+const OFFICER_RUN = 110; // after a suspect on foot
+const OFFICER_REACH = 8;
+const OFFICER_MIN_SECONDS = 2; // officers are out of their car at least this long before the arrest
+const WRECK_WAIT = 25; // if no police car got near a wreck in this time, the nearest officers come on foot
 const CAR_COLORS = ["#3a7bd5", "#e2c044", "#4caf6a", "#d9d9d9", "#8e44ad", "#2b2b2b", "#e67e22", "#16a0a0", "#b03a5b", "#7f8c8d"];
-export type CameraMode = "chase" | "first";
+export type CameraMode = "chase" | "first" | "view";
+export type ViewKind = "person" | "car" | "police" | "helicopter" | "player" | "city";
+const VIEW_KINDS: ViewKind[] = ["person", "car", "police", "helicopter", "player", "city"];
+// camera angles (from the subject's heading) tried in turn for a close-up, until one has a clear line of sight
+const VIEW_ANGLES = [0.7, -0.7, 2.45, -2.45, 1.57, -1.57, 0.15, Math.PI];
+
+export type SceneStats = {
+  people: { count: number; minParts: number; animatedNow: number };
+  cars: { count: number; minWheels: number; playerWheelsSpinning: boolean; minHeadlights: number; minTaillights: number };
+  police: { count: number; lightbars: number };
+  helicopters: { count: number; rotorsSpinning: number };
+  lights: number;
+  shadows: boolean;
+  textures: number;
+  sky: boolean;
+  triangles: number;
+};
+
+/** A car's paint, scorched darker the more damaged it is. */
+function wreckColor(c: { color: string; damage: number }): string {
+  if (c.damage <= 0) return c.color;
+  const k = 0.7 * Math.min(1, c.damage / MAX_DAMAGE);
+  const n = parseInt(c.color.slice(1), 16);
+  const mix = (v: number, to: number) => Math.round(v + (to - v) * k);
+  const rgb = (mix((n >> 16) & 255, 38) << 16) | (mix((n >> 8) & 255, 36) << 8) | mix(n & 255, 34);
+  return "#" + rgb.toString(16).padStart(6, "0");
+}
+
+function carKind(id: number): CarKind {
+  return id % 3 === 2 ? "wagon" : "sedan";
+}
 
 type Pt = { x: number; y: number };
 type Tile = { c: number; r: number };
-type Person = { x: number; y: number; bx: number; by: number; ox: number; oy: number; next: Tile | null; prev: Tile | null; v: number; angle: number; phase: number; color: string };
-type Heli = { x: number; y: number; z: number; angle: number; rotor: number; orbit: number; leaving: boolean };
+type Officer = { x: number; y: number; angle: number; phase: number; t: number; v: number; car: Police };
+type Person = { flee?: number; stun?: number; x: number; y: number; bx: number; by: number; ox: number; oy: number; next: Tile | null; prev: Tile | null; v: number; angle: number; phase: number; color: string };
+type Heli = { x: number; y: number; z: number; vx: number; vy: number; angle: number; rotor: number; orbit: number; bob: number; leaving: boolean };
 type Store = { kind: "weapons"; x: number; y: number; face: number; tile: Tile; cooldown: number; weapon: string };
-type Police = { x: number; y: number; home: Tile; next: Tile | null; v: number; a: number };
+type Police = { x: number; y: number; home: Tile; next: Tile | null; v: number; a: number; hits: number; disabled: boolean; stall: number };
 type Car = {
   id: number;
   x: number;
@@ -100,6 +157,9 @@ type Car = {
   next: Tile | null;
   prev: Tile | null;
   bodyAngle: number;
+  damage: number; // 0..100; at 100 the car is wrecked
+  kx?: number; // velocity from being knocked by the player's car
+  ky?: number;
 };
 
 export type GameState = {
@@ -114,7 +174,7 @@ export type GameState = {
   collisions: number;
   pickup: Pt | null;
   target: Pt | null;
-  police: Pt[];
+  police: (Pt & { disabled: boolean })[];
   world: { width: number; height: number };
   camera: Vec3;
   heading: number;
@@ -125,6 +185,7 @@ export type GameState = {
   cars: { id: number; x: number; y: number; occupied: boolean }[];
   carrying: boolean;
   cameraMode: CameraMode;
+  viewTarget: ViewKind | null;
   cameraDistance: number;
   people: Pt[];
   wanted: number;
@@ -132,6 +193,12 @@ export type GameState = {
   helicopters: Pt[];
   stores: { kind: string; x: number; y: number }[];
   weapon: string | null;
+  damage: number;
+  pursuit: { active: boolean; reason: string | null; secondsLeft: number | null };
+  officers: Pt[];
+  shots: number;
+  ammo: number;
+  hits: number;
 };
 
 function mulberry32(seed: number) {
@@ -172,9 +239,13 @@ function roadLines(count: number, rnd: () => number, b0: number, bw: number): nu
 
 // The river's sideways offset (0 or 1) along its length. It stays the same one tile either side of
 // every crossing road, so the water lies on both sides of each bridge.
-function riverOffsets(len: number, lines: number[], rnd: () => number): number[] {
+function riverOffsets(len: number, lines: number[], rnd: () => number, wide = -1): number[] {
   const val = lines.map(() => (rnd() < 0.5 ? 0 : 1));
-  const sw = lines.map((a, i) => (i + 1 < lines.length ? a + 2 + Math.floor(rnd() * Math.max(1, lines[i + 1] - a - 2)) : len));
+  // a line that is two tiles wide (the avenue) keeps the river straight one tile further
+  const sw = lines.map((a, i) => {
+    const w = a === wide ? 3 : 2;
+    return i + 1 < lines.length ? a + w + Math.floor(rnd() * Math.max(1, lines[i + 1] - a - w)) : len;
+  });
   const o: number[] = [];
   let i = 0;
   for (let q = 0; q < len; q++) {
@@ -194,6 +265,7 @@ export class Game {
   private blockColors: string[][] = [];
   private colLines: number[] = [];
   private rowLines: number[] = [];
+  private avenue = -1; // the avenue is two tiles wide: rows avenue and avenue + 1
   private rnd: () => number = Math.random;
   private ctx: CanvasRenderingContext2D | null = null;
   private renderer: Renderer3D | null = null;
@@ -207,10 +279,19 @@ export class Game {
   private lastRaf = 0;
   private last = 0;
   private steerVal = 0;
+  private stun = 0; // seconds the engine stays cut after a crash
   private camReady = false;
   private held: Record<Key, number> = { ArrowUp: 0, ArrowDown: 0, ArrowLeft: 0, ArrowRight: 0, Shift: 0 };
   private kbd: Record<Key, boolean> = { ArrowUp: false, ArrowDown: false, ArrowLeft: false, ArrowRight: false, Shift: false };
   private cameraMode: CameraMode = "chase";
+  private viewTarget: ViewKind | null = null;
+  private viewRef: object | null = null; // the thing a close-up view is locked on
+  private viewAngle = VIEW_ANGLES[0];
+  // animation: how far every wheel has rolled, and what moved in the last frame
+  private wheelSpin = new Map<string, { spin: number; x: number; y: number }>();
+  private lastSwing: number[] = [];
+  private lastRotor = new WeakMap<object, number>();
+  private animNow = { people: 0, playerWheels: false, rotors: 0 };
   private cars: Car[] = [];
   private carId: number | null = 0;
   private onFoot = false;
@@ -250,10 +331,22 @@ export class Game {
   private arrests = 0;
   private wantedLost = 0;
   private wantedHeat = 0;
+  private pursuitLeft = 0; // seconds until the pursuit ends; 0: no pursuit
+  private pursuitReason: string | null = null;
+  private officers: Officer[] = [];
+  private wreckT = 0; // how long the player has sat in a wrecked car with the police on their way
+  private lastCarId = 0;
+  private hitCars = new Set<number>();
+  private hitPeople = new Set<number>();
   private helis: Heli[] = [];
   private heliRnd: () => number = Math.random;
   private stores: Store[] = [];
   private weapon: string | null = null;
+  private ammo = 0;
+  private shots = 0;
+  private hits = 0;
+  private lastShot = -1e9; // performance.now() of the last shot
+  private tracer: { x1: number; y1: number; x2: number; y2: number; hit: boolean; at: number } | null = null;
   private station: { x: number; y: number; face: number; spawn: Pt } = { x: 0, y: 0, face: 0, spawn: { x: 0, y: 0 } };
   readonly sound = new SoundEngine();
 
@@ -275,7 +368,16 @@ export class Game {
     const hr0 = 11 + Math.floor(rr() * 15);
     this.colLines = roadLines(COLS, r, vc0, vw);
     this.rowLines = roadLines(ROWS, r, hr0, hw);
-    const ov = riverOffsets(ROWS, this.rowLines, rr);
+    // One east-west road is an avenue, two tiles wide: the row line nearest the middle of the city that
+    // has room for a second row beside it, clear of the east-west river.
+    this.avenue = -1;
+    for (let i = 1; i + 1 < this.rowLines.length; i++) {
+      const a = this.rowLines[i];
+      if (this.rowLines[i + 1] - a < 4 || (a + 1 >= hr0 - 1 && a <= hr0 + hw + 1)) continue;
+      if (this.avenue < 0 || Math.abs(a + 1 - ROWS / 2) < Math.abs(this.avenue + 1 - ROWS / 2)) this.avenue = a;
+    }
+    const av2 = this.avenue >= 0 ? this.avenue + 1 : -1;
+    const ov = riverOffsets(ROWS, this.rowLines, rr, this.avenue);
     const oh = riverOffsets(COLS, this.colLines, rr);
     const palette = ["#8a6f5a", "#6f7d8c", "#9b8b6e", "#7c6a8a", "#5f7f6c", "#8c5f5f", "#7a8592"];
     this.road = [];
@@ -286,7 +388,7 @@ export class Game {
       this.kind.push([]);
       this.blockColors.push([]);
       for (let c = 0; c < COLS; c++) {
-        const isRoad = this.colLines.includes(c) || this.rowLines.includes(row);
+        const isRoad = this.colLines.includes(c) || this.rowLines.includes(row) || row === av2;
         const water = (c >= vc0 + ov[row] && c < vc0 + ov[row] + vw) || (row >= hr0 + oh[c] && row < hr0 + oh[c] + hw);
         const k = isRoad ? (water ? K_BRIDGE : K_ROAD) : water ? K_WATER : K_BLOCK;
         this.kind[row].push(k);
@@ -307,7 +409,7 @@ export class Game {
     for (let i = 0; i < this.rowLines.length; i++) {
       for (let j = 0; j + 1 < this.colLines.length; j++) {
         const row = this.rowLines[i];
-        if (row === 0 || row === ROWS - 1) continue;
+        if (row === 0 || row === ROWS - 1 || row === this.avenue) continue;
         const seg: Tile[] = [];
         for (let c = this.colLines[j] + 1; c < this.colLines[j + 1]; c++) seg.push({ c, r: row });
         segs.push(seg);
@@ -318,7 +420,7 @@ export class Game {
         const c = this.colLines[j];
         if (c === 0 || c === COLS - 1) continue;
         const seg: Tile[] = [];
-        for (let row = this.rowLines[i] + 1; row < this.rowLines[i + 1]; row++) seg.push({ c, r: row });
+        for (let row = this.rowLines[i] + 1; row < this.rowLines[i + 1]; row++) if (row !== av2) seg.push({ c, r: row });
         segs.push(seg);
       }
     }
@@ -445,6 +547,15 @@ export class Game {
     return out;
   }
 
+  /** Neighbouring road tiles for traffic and walkers: they change sides of the avenue only at crossings. */
+  private laneNeighbors(t: Tile): Tile[] {
+    const n = this.neighbors(t);
+    if (this.avenue < 0 || (t.r !== this.avenue && t.r !== this.avenue + 1) || this.colLines.includes(t.c)) return n;
+    const other = t.r === this.avenue ? this.avenue + 1 : this.avenue;
+    const keep = n.filter((q) => q.r !== other);
+    return keep.length ? keep : n;
+  }
+
   private isRoadAt(px: number, py: number): boolean {
     if (!(px >= 0 && py >= 0 && px < WORLD_W && py < WORLD_H)) return false;
     return this.road[Math.floor(py / TILE)][Math.floor(px / TILE)];
@@ -483,6 +594,7 @@ export class Game {
     this.angle = Number.isFinite(nh) ? nh : this.angle;
     this.speed = 0;
     this.steerVal = 0;
+    this.stun = 0;
     this.touching = false;
     this.syncPlayerCar();
     this.camReady = false;
@@ -539,7 +651,7 @@ export class Game {
     if (this.onFoot) {
       // at a weapons store: steal a weapon
       const store = this.stores.find((s) => Math.hypot(s.x - this.x, s.y - this.y) <= STORE_DIST);
-      if (store) {
+      if (store && (store.cooldown <= 0 || !this.carInReach())) {
         this.stealWeapon(store);
         return;
       }
@@ -569,6 +681,26 @@ export class Game {
       return;
     }
     // get into the nearest free car in reach (taking one that is not yours steals it)
+    const best = this.carInReach();
+    if (!best) return;
+    if (best.id !== 0) this.raiseWanted(1); // any car but the player's own is stolen
+    best.mode = "player";
+    best.v = 0;
+    best.next = best.prev = null;
+    this.onFoot = false;
+    this.carId = best.id;
+    this.lastCarId = best.id;
+    this.x = best.x;
+    this.y = best.y;
+    this.angle = best.bodyAngle;
+    this.speed = 0;
+    this.steerVal = 0;
+    this.touching = false;
+    this.syncPlayerCar();
+  }
+
+  /** The nearest free car the player on foot can get into, if any. */
+  private carInReach(): Car | null {
     let best: Car | null = null;
     let bd = ENTER_DIST;
     for (const c of this.cars) {
@@ -579,20 +711,118 @@ export class Game {
         best = c;
       }
     }
-    if (!best) return;
-    if (best.id !== 0) this.raiseWanted(1); // any car but the player's own is stolen
-    best.mode = "player";
-    best.v = 0;
-    best.next = best.prev = null;
-    this.onFoot = false;
-    this.carId = best.id;
-    this.x = best.x;
-    this.y = best.y;
-    this.angle = best.bodyAngle;
-    this.speed = 0;
-    this.steerVal = 0;
-    this.touching = false;
-    this.syncPlayerCar();
+    return best;
+  }
+
+  /** What the player can do right now, as on-screen prompts. */
+  private prompts(): string[] {
+    if (!this.running) return [];
+    const out: string[] = [];
+    if (!this.onFoot) out.push("Press E to get out");
+    else {
+      const store = this.stores.find((s) => Math.hypot(s.x - this.x, s.y - this.y) <= STORE_DIST);
+      if (store && store.cooldown <= 0) out.push(`Press E to take the ${store.weapon}`);
+      else if (this.carInReach()) out.push("Press E to get in");
+    }
+    if (this.weapon && this.ammo > 0) out.push("Press F to fire");
+    return out;
+  }
+
+  /**
+   * Fires the held weapon straight ahead: one round, a higher wanted level, and a hit on the first car,
+   * police car or person within range and within a narrow cone around the player's heading.
+   */
+  private fire() {
+    if (!this.running || !this.weapon || this.ammo <= 0) return;
+    const now = performance.now();
+    if (now - this.lastShot < SHOT_GAP * 1000) return;
+    this.lastShot = now;
+    this.ammo--;
+    this.shots++;
+    const mine = !this.onFoot && this.carId !== null ? this.cars[this.carId] : null;
+    let bd = SHOT_RANGE;
+    let hit: { kind: "car"; car: Car } | { kind: "police"; p: Police } | { kind: "person"; p: Person } | null = null;
+    const aimed = (x: number, y: number): number => {
+      const dx = x - this.x, dy = y - this.y;
+      const d = Math.hypot(dx, dy);
+      if (d > SHOT_RANGE || d < 1e-6) return Infinity;
+      const da = Math.atan2(dy, dx) - this.angle;
+      return Math.abs(Math.atan2(Math.sin(da), Math.cos(da))) <= SHOT_CONE ? d : Infinity;
+    };
+    for (const c of this.cars) {
+      if (c === mine) continue;
+      const d = aimed(c.x, c.y);
+      if (d < bd) { bd = d; hit = { kind: "car", car: c }; }
+    }
+    for (const p of this.police) {
+      const d = aimed(p.x, p.y);
+      if (d < bd) { bd = d; hit = { kind: "police", p }; }
+    }
+    for (const p of this.people) {
+      const d = aimed(p.x, p.y);
+      if (d < bd) { bd = d; hit = { kind: "person", p }; }
+    }
+    const ca = Math.cos(this.angle), sa = Math.sin(this.angle);
+    const muzzle = this.onFoot ? 4 : CAR_LEN / 2 + 1;
+    let ex = this.x + ca * SHOT_RANGE, ey = this.y + sa * SHOT_RANGE;
+    let text = `Shot fired: ${this.ammo} left`;
+    if (hit) {
+      this.hits++;
+      if (hit.kind === "car") {
+        const c = hit.car;
+        ex = c.x; ey = c.y;
+        c.damage = Math.min(MAX_DAMAGE, c.damage + 20);
+        // the driver pulls over and stops
+        if (c.mode === "driving") {
+          c.mode = "parked";
+          c.v = 0;
+          c.next = c.prev = null;
+        }
+        text = "Hit a car";
+      } else if (hit.kind === "police") {
+        const q = hit.p;
+        ex = q.x; ey = q.y;
+        q.v = 0;
+        if (!q.disabled) {
+          q.hits++;
+          q.stall = SHOT_STALL;
+          if (q.hits >= POLICE_HITS) {
+            q.disabled = true;
+            q.next = null;
+            this.officers = this.officers.filter((o) => o.car !== q);
+          }
+        }
+        text = q.disabled ? "Police car disabled" : `Police car hit (${q.hits}/${POLICE_HITS})`;
+      } else {
+        const q = hit.p;
+        ex = q.x; ey = q.y;
+        this.scare(q);
+        text = "They run for it";
+      }
+    }
+    // everyone nearby runs from the noise
+    for (const q of this.people) if (Math.hypot(q.x - this.x, q.y - this.y) < 130) this.scare(q);
+    this.tracer = { x1: this.x + ca * muzzle, y1: this.y + sa * muzzle, x2: ex, y2: ey, hit: !!hit, at: now };
+    this.lastBonus = { text, t: 1.2 };
+    this.sound.shot();
+    // shooting is an offence: the wanted level goes up by one, and a pursuit starts
+    const w = this.wanted;
+    this.offence("shots fired");
+    this.raiseWanted(w + 1);
+  }
+
+  /** A person runs away (turning round if they were walking towards the player). */
+  private scare(p: Person) {
+    p.stun = 0;
+    p.flee = Math.max(p.flee || 0, FLEE_SECONDS);
+    if (!p.next || !p.prev) return;
+    const tc = center(p.next);
+    const towards = (tc.x - p.bx) * (this.x - p.x) + (tc.y - p.by) * (this.y - p.y) > 0;
+    if (towards) {
+      const n = p.next;
+      p.next = p.prev;
+      p.prev = n;
+    }
   }
 
   private stealWeapon(store: Store) {
@@ -601,6 +831,7 @@ export class Game {
       return;
     }
     this.weapon = store.weapon;
+    this.ammo = AMMO[store.weapon] ?? 6;
     store.cooldown = STORE_COOLDOWN;
     store.weapon = WEAPONS[Math.floor(this.peopleRnd() * WEAPONS.length)];
     this.raiseWanted(2);
@@ -616,6 +847,35 @@ export class Game {
     }
   }
 
+  /** A traffic offence: starts a pursuit, or starts the clock of the running one again. */
+  private offence(reason: string) {
+    if (!this.running || this.grace > 0) return;
+    this.pursuitLeft = PURSUIT_SECONDS;
+    this.pursuitReason = reason;
+    this.raiseWanted(1);
+  }
+
+  private endPursuit() {
+    this.pursuitLeft = 0;
+    this.pursuitReason = null;
+    this.officers = [];
+    this.wreckT = 0;
+  }
+
+  /** Wrecks the player's car (the one they sit in, or the one they last drove) where it stands. */
+  debugCrash() {
+    this.catchUp();
+    const car = this.cars[!this.onFoot && this.carId !== null ? this.carId : this.lastCarId];
+    if (!car) return;
+    car.damage = MAX_DAMAGE;
+    if (!this.onFoot) {
+      this.speed = 0;
+      this.lastBonus = { text: "Car wrecked! The police are coming", t: 4 };
+    }
+    this.syncSound();
+    this.draw();
+  }
+
   /** Sets the wanted level (0 to 5). */
   debugWanted(n: number) {
     this.catchUp();
@@ -624,6 +884,7 @@ export class Game {
     this.wanted = Math.max(0, Math.min(MAX_WANTED, v));
     this.wantedLost = 0;
     this.wantedHeat = 0;
+    if (this.wanted === 0) this.endPursuit();
     this.syncSound();
     this.draw();
   }
@@ -649,12 +910,20 @@ export class Game {
   // People walk along the edges of the streets (a fixed offset from the road's middle), turning at corners.
   private movePeople(dt: number) {
     for (const p of this.people) {
-      let remaining = p.v * dt;
+      if (p.stun && p.stun > 0) {
+        // knocked by a car: stands dazed for a moment
+        p.stun -= dt;
+        continue;
+      }
+      const fleeing = !!p.flee && p.flee > 0;
+      if (fleeing) p.flee! -= dt;
+      const pv = fleeing ? p.v * 3.4 : p.v;
+      let remaining = pv * dt;
       const ox = p.x, oy = p.y;
       for (let guard = 0; guard < 3 && remaining > 0; guard++) {
         if (!p.next) {
           const cur: Tile = { c: Math.floor(p.bx / TILE), r: Math.floor(p.by / TILE) };
-          const opts = this.neighbors(cur).filter((n) => this.kind[n.r][n.c] === K_ROAD || this.kind[n.r][n.c] === K_BRIDGE);
+          const opts = this.laneNeighbors(cur).filter((n) => this.kind[n.r][n.c] === K_ROAD || this.kind[n.r][n.c] === K_BRIDGE);
           const fwd = opts.filter((n) => !p.prev || n.c !== p.prev.c || n.r !== p.prev.r);
           const pool = fwd.length ? fwd : opts;
           if (!pool.length) break;
@@ -675,6 +944,12 @@ export class Game {
           remaining = 0;
         }
       }
+      // along the avenue people keep to its outer kerb, drifting across to it instead of walking down the middle
+      if (this.avenue >= 0 && p.next && p.prev && p.next.r === p.prev.r && (p.next.r === this.avenue || p.next.r === this.avenue + 1)) {
+        const wantOy = p.next.r === this.avenue ? -15 : 15;
+        const d = wantOy - p.oy, m = 20 * dt;
+        p.oy += Math.abs(d) <= m ? d : Math.sign(d) * m;
+      }
       p.x = p.bx + p.ox;
       p.y = p.by + p.oy;
       if (Math.hypot(p.x - ox, p.y - oy) > 1e-4) {
@@ -682,7 +957,7 @@ export class Game {
         let d = a - p.angle;
         d = Math.atan2(Math.sin(d), Math.cos(d));
         p.angle += d * (1 - Math.exp(-dt * 10));
-        p.phase += p.v * dt * 0.3;
+        p.phase += (fleeing ? pv * 0.6 : pv) * dt * 0.3;
       }
     }
   }
@@ -698,42 +973,54 @@ export class Game {
     for (let i = active.length; i < want; i++) {
       // fly in from outside the view, from a random direction
       const a = this.heliRnd() * Math.PI * 2;
-      const h: Heli = { x: this.x + Math.cos(a) * HELI_SPAWN_DIST, y: this.y + Math.sin(a) * HELI_SPAWN_DIST, z: 150, angle: a + Math.PI, rotor: 0, orbit: this.heliRnd() * Math.PI * 2, leaving: false };
+      const h: Heli = {
+        x: this.x + Math.cos(a) * HELI_SPAWN_DIST, y: this.y + Math.sin(a) * HELI_SPAWN_DIST, z: 150,
+        vx: -Math.cos(a) * HELI_SPEED * 0.8, vy: -Math.sin(a) * HELI_SPEED * 0.8,
+        angle: a + Math.PI, rotor: 0, orbit: this.heliRnd() * Math.PI * 2, bob: this.heliRnd() * 6, leaving: false,
+      };
       this.helis.push(h);
       active.push(h);
     }
     for (let i = want; i < active.length; i++) active[i].leaving = true;
+    // the player's velocity: a helicopter circling a moving car has to keep up with it
+    const pvx = Math.cos(this.angle) * this.speed, pvy = Math.sin(this.angle) * this.speed;
     let k = 0;
     for (const h of this.helis) {
       h.rotor += dt * 28;
-      let tx: number, ty: number, tz: number;
+      h.bob += dt * 1.7;
+      // the velocity the helicopter wants; it reaches it with limited acceleration, so it banks into
+      // turns, overshoots a little and never stops dead or changes direction in an instant
+      let wx: number, wy: number, tz: number;
       if (h.leaving) {
         const dx = h.x - this.x, dy = h.y - this.y;
         const l = Math.hypot(dx, dy) || 1;
-        tx = h.x + (dx / l) * 500;
-        ty = h.y + (dy / l) * 500;
+        wx = (dx / l) * HELI_SPEED;
+        wy = (dy / l) * HELI_SPEED;
         tz = 180;
       } else {
-        h.orbit += dt * 0.9;
+        // fly a circle around the player
+        h.orbit += dt * HELI_ORBIT_RATE;
         const oa = h.orbit + (k++ * Math.PI * 2) / Math.max(1, want);
-        tx = this.x + Math.cos(oa) * HELI_ORBIT;
-        ty = this.y + Math.sin(oa) * HELI_ORBIT;
+        const tx = this.x + Math.cos(oa) * HELI_ORBIT, ty = this.y + Math.sin(oa) * HELI_ORBIT;
+        wx = pvx - Math.sin(oa) * HELI_ORBIT * HELI_ORBIT_RATE + (tx - h.x) * 1.5;
+        wy = pvy + Math.cos(oa) * HELI_ORBIT * HELI_ORBIT_RATE + (ty - h.y) * 1.5;
+        const wl = Math.hypot(wx, wy);
+        if (wl > HELI_SPEED) { wx *= HELI_SPEED / wl; wy *= HELI_SPEED / wl; }
         tz = 70;
       }
-      const dx = tx - h.x, dy = ty - h.y;
-      const len = Math.hypot(dx, dy);
-      const step = HELI_SPEED * dt;
-      if (len > 1e-6) {
-        const m = Math.min(len, step);
-        h.x += (dx / len) * m;
-        h.y += (dy / len) * m;
-        if (len > 8) {
-          let d = Math.atan2(dy, dx) - h.angle;
-          d = Math.atan2(Math.sin(d), Math.cos(d));
-          h.angle += d * (1 - Math.exp(-dt * 3));
-        }
+      const ax = wx - h.vx, ay = wy - h.vy;
+      const al = Math.hypot(ax, ay), am = HELI_ACCEL * dt;
+      if (al <= am) { h.vx = wx; h.vy = wy; } else { h.vx += (ax / al) * am; h.vy += (ay / al) * am; }
+      h.x += h.vx * dt;
+      h.y += h.vy * dt;
+      const sp = Math.hypot(h.vx, h.vy);
+      if (sp > 5) {
+        // the nose swings round to the direction of flight, faster the faster it flies
+        let d = Math.atan2(h.vy, h.vx) - h.angle;
+        d = Math.atan2(Math.sin(d), Math.cos(d));
+        h.angle += d * (1 - Math.exp(-dt * Math.min(4, 1 + sp / 40)));
       }
-      h.z += (tz - h.z) * (1 - Math.exp(-dt * 1.2));
+      h.z += (tz + Math.sin(h.bob) * 1.6 - h.z) * (1 - Math.exp(-dt * 1.2));
     }
     this.helis = this.helis.filter((h) => !h.leaving || Math.hypot(h.x - this.x, h.y - this.y) < 1100);
   }
@@ -741,12 +1028,12 @@ export class Game {
   private updateWanted(dt: number) {
     for (const s of this.stores) if (s.cooldown > 0) s.cooldown -= dt;
     if (this.wanted <= 0) return;
-    const near = this.police.reduce((m, p) => Math.min(m, Math.hypot(p.x - this.x, p.y - this.y)), Infinity);
+    const near = this.police.reduce((m, p) => (p.disabled ? m : Math.min(m, Math.hypot(p.x - this.x, p.y - this.y))), Infinity);
     if (near > WANTED_SEEN_DIST) {
       this.wantedHeat = 0;
       this.wantedLost += dt;
       if (this.wantedLost >= WANTED_DECAY_SECONDS) {
-        this.wanted--;
+        if (this.wanted > 1 || this.pursuitLeft <= 0) this.wanted--; // a pursuit keeps it at 1 or more
         this.wantedLost = 0;
       }
     } else {
@@ -771,21 +1058,31 @@ export class Game {
     this.wantedLost = 0;
     this.wantedHeat = 0;
     this.weapon = null;
+    this.ammo = 0;
     this.helis = [];
-    // leave the car where it is; start again on foot at the police station
-    if (!this.onFoot && this.carId !== null) {
-      const car = this.cars[this.carId];
-      if (car) {
-        car.mode = "parked";
-        car.v = 0;
-        car.next = car.prev = null;
-      }
-    }
-    this.onFoot = true;
-    this.carId = null;
+    this.endPursuit();
+    // start again at the police station, in the car the player drove (repaired)
+    const car = this.cars[!this.onFoot && this.carId !== null ? this.carId : this.lastCarId] || this.cars[0];
     this.x = this.station.spawn.x;
     this.y = this.station.spawn.y;
-    this.angle = this.station.face + Math.PI; // facing the station, the camera out on the street
+    const f = this.station.face;
+    // along the street in front of the station
+    this.angle = [f + Math.PI / 2, f - Math.PI / 2, f].find((a) => !this.carHits(this.x + Math.cos(a) * 30, this.y + Math.sin(a) * 30, a)) ?? f;
+    if (car) {
+      car.mode = "player";
+      car.v = 0;
+      car.next = car.prev = null;
+      car.kx = car.ky = 0;
+      car.damage = 0;
+      this.onFoot = false;
+      this.carId = car.id;
+      this.lastCarId = car.id;
+    } else {
+      this.onFoot = true;
+      this.carId = null;
+    }
+    this.syncPlayerCar();
+    this.stun = 0;
     this.speed = 0;
     this.steerVal = 0;
     this.touching = false;
@@ -801,7 +1098,10 @@ export class Game {
   }
 
   private toggleCamera() {
+    // C leaves a close-up view for the chase view; otherwise it switches chase <-> first person
     this.cameraMode = this.cameraMode === "chase" ? "first" : "chase";
+    this.viewTarget = null;
+    this.viewRef = null;
     // a camera cut: the new view starts in place
     this.camReady = false;
     this.updateCamera(0);
@@ -810,6 +1110,7 @@ export class Game {
   private action(a: Action) {
     this.catchUp();
     if (a === "e") this.toggleCar();
+    else if (a === "f") this.fire();
     else this.toggleCamera();
     this.syncSound();
     this.draw();
@@ -817,13 +1118,13 @@ export class Game {
 
   private placeCars() {
     const s = center(this.startTile);
-    this.cars = [{ id: 0, x: s.x, y: s.y, angle: 0, bodyAngle: 0, mode: "player", color: "#dc3824", v: 0, next: null, prev: null }];
+    this.cars = [{ id: 0, x: s.x, y: s.y, angle: 0, bodyAngle: 0, mode: "player", color: "#dc3824", v: 0, next: null, prev: null, damage: 0 }];
     let id = 1;
     for (const p of this.parkedSpots)
-      this.cars.push({ id, x: p.x, y: p.y, angle: p.angle, bodyAngle: p.angle, mode: "parked", color: CAR_COLORS[id % CAR_COLORS.length], v: 0, next: null, prev: null }), id++;
+      this.cars.push({ id, x: p.x, y: p.y, angle: p.angle, bodyAngle: p.angle, mode: "parked", color: CAR_COLORS[id % CAR_COLORS.length], v: 0, next: null, prev: null, damage: 0 }), id++;
     for (const t of this.trafficStarts) {
       const c = center(t);
-      this.cars.push({ id, x: c.x, y: c.y, angle: 0, bodyAngle: 0, mode: "driving", color: CAR_COLORS[(id * 3) % CAR_COLORS.length], v: 0, next: null, prev: null });
+      this.cars.push({ id, x: c.x, y: c.y, angle: 0, bodyAngle: 0, mode: "driving", color: CAR_COLORS[(id * 3) % CAR_COLORS.length], v: 0, next: null, prev: null, damage: 0 });
       id++;
     }
     this.trafficRnd = mulberry32(hashSeed(this.seed, 8));
@@ -862,7 +1163,7 @@ export class Game {
       const c = center(t);
       this.parkedSpots.push(horiz ? { x: c.x, y: c.y + side * 12, angle: r() < 0.5 ? 0 : Math.PI } : { x: c.x + side * 12, y: c.y, angle: r() < 0.5 ? Math.PI / 2 : -Math.PI / 2 });
     }
-    const far = this.roadTiles.filter((t) => Math.hypot(center(t).x - s0.x, center(t).y - s0.y) > 200);
+    const far = this.roadTiles.filter((t) => Math.hypot(center(t).x - s0.x, center(t).y - s0.y) > 200 && !this.policePos.some((q) => Math.abs(q.c - t.c) + Math.abs(q.r - t.r) <= 1));
     for (let i = 0; i < TRAFFIC_COUNT; i++) {
       const t = pick(far);
       if (t) this.trafficStarts.push(t);
@@ -871,6 +1172,21 @@ export class Game {
 
   private moveTraffic(dt: number) {
     for (const c of this.cars) {
+      if (c.kx || c.ky) {
+        // shoved by the player's car: slides on and comes to rest
+        const nx = c.x + (c.kx || 0) * dt, ny = c.y + (c.ky || 0) * dt;
+        const k = Math.exp(-dt * 4);
+        if (c.mode !== "player" && [[6, 0], [-6, 0], [0, 6], [0, -6]].every(([ox, oy]) => this.isRoadAt(nx + ox, ny + oy))) {
+          c.x = nx;
+          c.y = ny;
+          c.kx = (c.kx || 0) * k;
+          c.ky = (c.ky || 0) * k;
+          if (Math.hypot(c.kx, c.ky) < 6) c.kx = c.ky = 0;
+        } else c.kx = c.ky = 0;
+        c.next = null;
+        c.v = 0;
+        continue;
+      }
       if (c.mode !== "driving") continue;
       const dv = TRAFFIC_SPEED - c.v;
       c.v += Math.abs(dv) <= 120 * dt ? dv : Math.sign(dv) * 120 * dt;
@@ -882,9 +1198,11 @@ export class Game {
           const cc = center(cur);
           if (Math.hypot(cc.x - c.x, cc.y - c.y) > 0.5) c.next = cur;
           else {
-            const opts = this.neighbors(cur);
-            const fwd = opts.filter((n) => !c.prev || n.c !== c.prev.c || n.r !== c.prev.r);
-            const pool = fwd.length ? fwd : opts;
+            const opts = this.laneNeighbors(cur);
+            // not through a crossing where a police car stands
+            const free = opts.filter((n) => !this.police.some((q) => q.v < 1 && Math.hypot(q.x - (n.c + 0.5) * TILE, q.y - (n.r + 0.5) * TILE) < TILE * 0.8));
+            const fwd = free.filter((n) => !c.prev || n.c !== c.prev.c || n.r !== c.prev.r);
+            const pool = fwd.length ? fwd : free.length ? free : opts;
             if (!pool.length) break;
             c.prev = cur;
             c.next = pool[Math.floor(this.trafficRnd() * pool.length)];
@@ -932,7 +1250,7 @@ export class Game {
         this.y += my;
       } else if (!this.footHits(this.x + mx, this.y)) this.x += mx;
       else if (!this.footHits(this.x, this.y + my)) this.y += my;
-      this.walkPhase += Math.abs(this.speed) * dt * 0.25;
+      this.walkPhase += (5 + Math.abs(this.speed) * 0.075) * dt;
     }
   }
 
@@ -976,15 +1294,24 @@ export class Game {
     this.arrests = 0;
     this.wantedLost = 0;
     this.wantedHeat = 0;
+    this.endPursuit();
+    this.lastCarId = 0;
+    this.hitCars.clear();
+    this.hitPeople.clear();
     this.helis = [];
     this.heliRnd = mulberry32(hashSeed(this.seed, 14));
     this.weapon = null;
+    this.ammo = 0;
+    this.shots = 0;
+    this.hits = 0;
+    this.tracer = null;
     for (const st of this.stores) st.cooldown = 0;
     this.placePeople();
     this.target = null;
     this.pickup = this.randomPoint();
     this.resetPolice();
     this.steerVal = 0;
+    this.stun = 0;
     this.camYaw = this.angle;
     this.camReady = false;
     this.updateCamera(0);
@@ -997,20 +1324,34 @@ export class Game {
     d = Math.atan2(Math.sin(d), Math.cos(d));
     const instant = !this.camReady || dt <= 0;
     this.camYaw += instant ? d : d * (1 - Math.exp(-dt * CAM_TURN));
+    if (this.cameraMode === "view" && this.viewTarget) {
+      this.viewCamera(this.viewTarget);
+      this.camReady = true;
+      return;
+    }
     if (this.cameraMode === "first") {
       // first person: from the driver's seat (or the walker's eyes), fixed to the player
       const ca = Math.cos(this.angle), sa = Math.sin(this.angle);
       this.camYaw = this.angle;
-      const f = this.onFoot ? 1.5 : -1, l = this.onFoot ? 0 : -2, z = this.onFoot ? 11 : 9.5;
+      const f = this.onFoot ? 1.2 : -1.5, l = this.onFoot ? 0 : -2, z = this.onFoot ? 8.9 : 7.2;
       this.cam = { x: this.x + f * ca - l * sa, y: this.y + f * sa + l * ca, z };
       this.look = { x: this.x + ca * 120 - l * sa, y: this.y + sa * 120 + l * ca, z: z - 4 };
       this.camReady = true;
       return;
     }
     const cx = Math.cos(this.camYaw), cy = Math.sin(this.camYaw);
-    const BACK = this.onFoot ? 55 : 85, UP = this.onFoot ? 52 : 95, AHEAD = this.onFoot ? 30 : 45;
-    const want = { x: this.x - cx * BACK, y: this.y - cy * BACK, z: UP };
-    const wantLook = { x: this.x + cx * AHEAD, y: this.y + cy * AHEAD, z: 0 };
+    const BACK = this.onFoot ? 38 : 66, UP = this.onFoot ? 25 : 46, AHEAD = this.onFoot ? 22 : 42;
+    // where a building stands between the camera and the player, the camera comes in closer
+    let f = 1;
+    for (let i = 1; i <= 12; i++) {
+      const k = i / 12;
+      if (this.buildingAt(this.x - cx * BACK * k, this.y - cy * BACK * k, UP * k)) {
+        f = Math.max(0.3, (i - 1) / 12);
+        break;
+      }
+    }
+    const want = { x: this.x - cx * BACK * f, y: this.y - cy * BACK * f, z: UP * f };
+    const wantLook = { x: this.x + cx * AHEAD, y: this.y + cy * AHEAD, z: this.onFoot ? 5 : 3 };
     if (instant) {
       this.cam = want;
       this.look = wantLook;
@@ -1030,8 +1371,180 @@ export class Game {
     };
   }
 
+  /** The height of the ground a walker stands on: sidewalks and parks are a step above the street. */
+  private groundZ(x: number, y: number): number {
+    const c = Math.floor(x / TILE), r = Math.floor(y / TILE);
+    if (c < 0 || r < 0 || c >= COLS || r >= ROWS) return 0;
+    const k = this.kind[r][c];
+    return k === K_BLOCK ? 1.2 : k === K_PARK ? 1 : 0;
+  }
+
+  /** True where a building fills the point (x, y) at height z. */
+  private buildingAt(x: number, y: number, z: number): boolean {
+    const c = Math.floor(x / TILE), r = Math.floor(y / TILE);
+    if (c < 0 || r < 0 || c >= COLS || r >= ROWS || this.kind[r][c] !== K_BLOCK) return false;
+    const lx = x - c * TILE, ly = y - r * TILE;
+    if (lx < 2 || ly < 2 || lx > TILE - 2 || ly > TILE - 2) return false;
+    return (this.heights[r]?.[c] ?? 0) + 4 > z;
+  }
+
+  /** The nearest thing of a kind to the player, for a close-up view. */
+  private pickViewRef(kind: ViewKind): object | null {
+    const near = <T extends { x: number; y: number }>(list: T[]): T | null => {
+      let best: T | null = null, bd = Infinity;
+      for (const o of list) {
+        const d = Math.hypot(o.x - this.x, o.y - this.y);
+        if (d < bd) { bd = d; best = o; }
+      }
+      return best;
+    };
+    if (kind === "person") return near(this.people);
+    if (kind === "car") return near(this.cars.filter((c) => this.onFoot || c.id !== this.carId));
+    if (kind === "police") return near(this.police);
+    if (kind === "helicopter") return near(this.helis);
+    return null;
+  }
+
+  /** Close-up cameras: three-quarter views of the nearest person, car, police car, helicopter or the player; or a view across the city. */
+  private viewCamera(kind: ViewKind) {
+    if (kind === "city") {
+      // from high above the player, looking across the city towards its far side, the horizon in the upper part of the frame
+      let dx = WORLD_W / 2 - this.x, dy = WORLD_H / 2 - this.y;
+      if (Math.hypot(dx, dy) < 250) { dx = 1; dy = 0.35; }
+      const l = Math.hypot(dx, dy);
+      dx /= l; dy /= l;
+      this.cam = { x: this.x - dx * 150, y: this.y - dy * 150, z: 215 };
+      this.look = { x: this.x + dx * 420, y: this.y + dy * 420, z: 60 };
+      return;
+    }
+    let ref = this.viewRef;
+    const alive =
+      kind === "person" ? this.people.includes(ref as Person)
+      : kind === "car" ? this.cars.includes(ref as Car) && (this.onFoot || (ref as Car).id !== this.carId)
+      : kind === "police" ? this.police.includes(ref as Police)
+      : kind === "helicopter" ? this.helis.includes(ref as Heli)
+      : true;
+    if (!alive) ref = this.viewRef = this.pickViewRef(kind);
+    // the subject: where it is, which way it faces, and how close the camera comes
+    let sx = this.x, sy = this.y, sz = 0, sa = this.angle, dist = 27, up = 9.5, lookZ = 4;
+    const personShot = () => { dist = 15.5; up = 7.6; lookZ = 5.1; };
+    if (kind === "person" && ref) {
+      const p = ref as Person;
+      sx = p.x; sy = p.y; sa = p.angle;
+      personShot();
+    } else if (kind === "car" && ref) {
+      const c = ref as Car;
+      sx = c.x; sy = c.y; sa = c.bodyAngle;
+    } else if (kind === "police" && ref) {
+      const p = ref as Police;
+      sx = p.x; sy = p.y; sa = this.policeAngles[this.police.indexOf(p)] || 0;
+    } else if (kind === "helicopter") {
+      const h = ref as Heli | null;
+      // with no helicopter in the air, the view waits where one would hover
+      if (h) { sx = h.x; sy = h.y; sz = h.z; sa = h.angle; } else sz = 70;
+      dist = 44; up = 9; lookZ = 5.5;
+    } else if (this.onFoot) personShot();
+    const clear = (a: number) => {
+      if (sz > 0) return true;
+      for (const k of [1, 0.66, 0.33]) if (this.terrain(sx + Math.cos(sa + a) * dist * k, sy + Math.sin(sa + a) * dist * k) === "block") return false;
+      return true;
+    };
+    if (!clear(this.viewAngle)) this.viewAngle = VIEW_ANGLES.find(clear) ?? this.viewAngle;
+    const a = sa + this.viewAngle;
+    this.cam = { x: sx + Math.cos(a) * dist, y: sy + Math.sin(a) * dist, z: sz + up };
+    this.look = { x: sx, y: sy, z: sz + lookZ };
+  }
+
+  /** Frames the nearest thing of a kind close up (or the city); null returns to the chase view. */
+  debugView(kind: unknown) {
+    this.catchUp();
+    if (kind === null || kind === undefined) {
+      this.cameraMode = "chase";
+      this.viewTarget = null;
+      this.viewRef = null;
+    } else if (typeof kind === "string" && VIEW_KINDS.includes(kind as ViewKind)) {
+      this.cameraMode = "view";
+      this.viewTarget = kind as ViewKind;
+      this.viewRef = this.pickViewRef(this.viewTarget);
+      this.viewAngle = VIEW_ANGLES[0];
+    } else return;
+    this.camReady = false;
+    this.updateCamera(0);
+    this.draw();
+  }
+
+  /** Moves the models' animations on by one frame and notes what moved. */
+  private updateAnim() {
+    const seen = new Set<string>();
+    const roll = (key: string, x: number, y: number, heading: number): number => {
+      seen.add(key);
+      let e = this.wheelSpin.get(key);
+      if (!e) {
+        e = { spin: 0, x, y };
+        this.wheelSpin.set(key, e);
+      }
+      const dx = x - e.x, dy = y - e.y;
+      e.x = x;
+      e.y = y;
+      if (Math.hypot(dx, dy) > 40) return 0; // moved by a reset or a teleport, not by driving
+      const d = dx * Math.cos(heading) + dy * Math.sin(heading);
+      e.spin = (e.spin + d / WHEEL_R) % (Math.PI * 2000);
+      return d;
+    };
+    let playerWheels = false;
+    for (const c of this.cars) {
+      const mine = !this.onFoot && c.id === this.carId;
+      const d = mine ? roll("c" + c.id, this.x, this.y, this.angle) : roll("c" + c.id, c.x, c.y, c.bodyAngle);
+      if (mine && Math.abs(d) > 1e-6) playerWheels = true;
+    }
+    this.police.forEach((p, i) => roll("p" + i, p.x, p.y, this.policeAngles[i] || 0));
+    for (const k of [...this.wheelSpin.keys()]) if (!seen.has(k)) this.wheelSpin.delete(k);
+    // people: whose arms and legs are at a different angle than a frame ago
+    let people = 0;
+    this.people.forEach((p, i) => {
+      const swing = Math.sin(p.phase);
+      if (this.lastSwing[i] !== undefined && Math.abs(swing - this.lastSwing[i]) > 1e-7) people++;
+      this.lastSwing[i] = swing;
+    });
+    this.lastSwing.length = this.people.length;
+    let rotors = 0;
+    for (const h of this.helis) {
+      const before = this.lastRotor.get(h);
+      if (before !== undefined && before !== h.rotor) rotors++;
+      this.lastRotor.set(h, h.rotor);
+    }
+    this.animNow = { people, playerWheels, rotors };
+  }
+
+  private spinOf(key: string): number {
+    return this.wheelSpin.get(key)?.spin ?? 0;
+  }
+
+  /** What the scene is made of and what moved in the last frame. */
+  sceneStats(): SceneStats {
+    this.catchUp();
+    const r = this.renderer?.stats;
+    return {
+      people: { count: this.people.length, minParts: r ? r.people.minParts : 0, animatedNow: this.animNow.people },
+      cars: {
+        count: r ? r.cars.count : 0,
+        minWheels: r ? r.cars.minWheels : 0,
+        playerWheelsSpinning: this.animNow.playerWheels,
+        minHeadlights: r ? r.cars.minHeadlights : 0,
+        minTaillights: r ? r.cars.minTaillights : 0,
+      },
+      police: { count: this.police.length, lightbars: r ? r.police.lightbars : 0 },
+      helicopters: { count: this.helis.length, rotorsSpinning: this.animNow.rotors },
+      lights: r ? r.lights : 0,
+      shadows: r ? r.shadows : false,
+      textures: r ? r.textures : 0,
+      sky: r ? r.sky : false,
+      triangles: r ? r.triangles : 0,
+    };
+  }
+
   private resetPolice() {
-    this.police = this.policePos.map((t) => ({ ...center(t), home: t, next: null, v: 0, a: 0 }));
+    this.police = this.policePos.map((t) => ({ ...center(t), home: t, next: null, v: 0, a: 0, hits: 0, disabled: false, stall: 0 }));
     this.policeAngles = this.police.map(() => 0);
   }
 
@@ -1065,6 +1578,7 @@ export class Game {
   }
 
   private endRound() {
+    this.endPursuit();
     this.running = false;
     this.over = true;
     this.speed = 0;
@@ -1077,9 +1591,16 @@ export class Game {
 
   catchPlayer() {
     if (!this.running) return;
-    if (this.wanted > 0) {
+    // a moving car caught during a pursuit loses a life as in a plain chase; otherwise the wanted are arrested
+    const moving = this.pursuitLeft > 0 && !this.onFoot && Math.abs(this.speed) >= ARREST_SPEED;
+    if (this.wanted > 0 && !moving) {
       this.arrest();
       return;
+    }
+    if (moving) {
+      this.wanted = 0;
+      this.helis.forEach((h) => (h.leaving = true));
+      this.endPursuit();
     }
     this.lives = Math.max(0, this.lives - 1);
     this.resetPolice();
@@ -1094,7 +1615,7 @@ export class Game {
     if (typeof key !== "string") return null;
     if (KEYS.includes(key as Key)) return key as Key;
     const l = key.toLowerCase();
-    if (l === "e" || l === "c") return l;
+    if (l === "e" || l === "c" || l === "f") return l;
     if (l === "shift") return "Shift";
     return null;
   }
@@ -1106,7 +1627,7 @@ export class Game {
     this.catchUp();
     const held = list.filter((k): k is Key => KEYS.includes(k as Key));
     for (const k of held) this.held[k]++;
-    for (const k of list) if (k === "e" || k === "c") this.action(k);
+    for (const k of list) if (k === "e" || k === "c" || k === "f") this.action(k);
     return new Promise((resolve) => {
       setTimeout(() => {
         this.catchUp();
@@ -1119,7 +1640,7 @@ export class Game {
   setKey(key: string, down: boolean, repeat = false) {
     const k = Game.normKey(key);
     if (!k) return;
-    if (k === "e" || k === "c") {
+    if (k === "e" || k === "c" || k === "f") {
       if (down && !repeat) this.action(k);
       return;
     }
@@ -1150,7 +1671,7 @@ export class Game {
       collisions: this.collisions,
       pickup: this.pickup ? { ...this.pickup } : null,
       target: this.target ? { ...this.target } : null,
-      police: this.police.map((p) => ({ x: p.x, y: p.y })),
+      police: this.police.map((p) => ({ x: p.x, y: p.y, disabled: p.disabled })),
       world: { width: WORLD_W, height: WORLD_H },
       camera: { x: this.cam.x, y: this.cam.y, z: this.cam.z },
       heading: Math.atan2(Math.sin(this.angle), Math.cos(this.angle)),
@@ -1161,6 +1682,7 @@ export class Game {
       cars: this.cars.map((c) => ({ id: c.id, x: c.x, y: c.y, occupied: c.mode === "player" })),
       carrying: !this.pickup && !!this.target,
       cameraMode: this.cameraMode,
+      viewTarget: this.cameraMode === "view" ? this.viewTarget : null,
       cameraDistance: Math.hypot(this.cam.x - this.x, this.cam.y - this.y, this.cam.z - (this.onFoot ? 6 : 5)),
       people: this.people.map((p) => ({ x: p.x, y: p.y })),
       wanted: this.wanted,
@@ -1168,7 +1690,24 @@ export class Game {
       helicopters: this.helis.map((h) => ({ x: h.x, y: h.y })),
       stores: this.stores.map((s) => ({ kind: s.kind, x: s.x, y: s.y })),
       weapon: this.weapon,
+      damage: this.carDamage(),
+      pursuit: this.pursuitState(),
+      officers: this.officers.map((o) => ({ x: o.x, y: o.y })),
+      shots: this.shots,
+      ammo: this.weapon ? this.ammo : 0,
+      hits: this.hits,
     };
+  }
+
+  private pursuitState() {
+    const on = this.pursuitLeft > 0;
+    return { active: on, reason: on ? this.pursuitReason : null, secondsLeft: on ? Math.round(this.pursuitLeft * 10) / 10 : null };
+  }
+
+  /** Damage of the car the player is in (0 to 100; 0 on foot). */
+  private carDamage(): number {
+    const car = !this.onFoot && this.carId !== null ? this.cars[this.carId] : null;
+    return car ? Math.min(MAX_DAMAGE, Math.round(car.damage * 10) / 10) : 0;
   }
 
   speedLimit() {
@@ -1341,7 +1880,11 @@ export class Game {
       webgl: !!this.renderer,
       wanted: this.wanted,
       weapon: this.weapon,
-      store: this.onFoot && this.running && this.stores.some((st) => Math.hypot(st.x - this.x, st.y - this.y) <= STORE_DIST),
+      damage: this.carDamage(),
+      pursuit: this.pursuitLeft > 0 ? { reason: this.pursuitReason || "", secondsLeft: Math.ceil(this.pursuitLeft) } : null,
+      inCar: !this.onFoot,
+      ammo: this.weapon ? this.ammo : 0,
+      prompt: this.prompts().join("  ·  "),
     };
   }
 
@@ -1379,6 +1922,7 @@ export class Game {
         }
       }
     }
+    this.updateAnim();
     this.updateCamera(simDt);
   }
 
@@ -1387,6 +1931,19 @@ export class Game {
     this.elapsed += dt;
     this.timeLeft -= dt;
     if (this.grace > 0) this.grace -= dt;
+    if (this.pursuitLeft > 0) {
+      const car = !this.onFoot && this.carId !== null ? this.cars[this.carId] : null;
+      // the clock does not run out on someone sitting in a wreck: the police are on their way
+      if (!(car && car.damage >= MAX_DAMAGE)) this.pursuitLeft -= dt;
+      if (this.pursuitLeft <= 0) {
+        // the pursuit is over without an arrest
+        this.endPursuit();
+        this.wanted = 0;
+        this.wantedLost = 0;
+        this.wantedHeat = 0;
+        this.lastBonus = { text: "You lost the police", t: 2.5 };
+      }
+    }
     if (this.flash > 0) this.flash -= dt;
     if (this.lastBonus) {
       this.lastBonus.t -= dt;
@@ -1414,19 +1971,30 @@ export class Game {
     this.updateWorld(dt);
   }
 
+  /**
+   * Car physics. The engine's pull falls off as the car nears its top speed, so it gains speed quickly at
+   * first and ever more slowly; with no pedal the car coasts against rolling and air drag; the brakes take
+   * time; and the faster the car goes, the wider it turns.
+   */
   private updateCar(dt: number) {
-    // --- car physics ---
-    const up = this.isDown("ArrowUp"), down = this.isDown("ArrowDown");
-    if (up && !down) {
-      if (this.speed < 0) this.speed = Math.min(0, this.speed + BRAKE * dt);
-      else this.speed = Math.min(MAX_SPEED, this.speed + ACCEL * dt);
-    } else if (down && !up) {
-      if (this.speed > 0) this.speed = Math.max(0, this.speed - BRAKE * dt);
-      else this.speed = Math.max(-MAX_REVERSE, this.speed - REVERSE_ACCEL * dt);
-    } else {
-      if (this.speed > 0) this.speed = Math.max(0, this.speed - FRICTION * dt);
-      else if (this.speed < 0) this.speed = Math.min(0, this.speed + FRICTION * dt);
+    const car = this.carId !== null ? this.cars[this.carId] : null;
+    const wrecked = !!car && car.damage >= MAX_DAMAGE;
+    if (this.stun > 0) this.stun -= dt;
+    const power = !wrecked && this.stun <= 0;
+    const up = this.isDown("ArrowUp") && !this.isDown("ArrowDown"), down = this.isDown("ArrowDown") && !this.isDown("ArrowUp");
+    let v = this.speed;
+    if ((down && v > 0) || (up && v < 0)) {
+      // the brakes (they still work in a wreck)
+      const dv = (BRAKE + ROLL_DRAG) * dt;
+      v = Math.abs(v) <= dv ? 0 : v - Math.sign(v) * dv;
+    } else if (up && power) v += ((MAX_SPEED - v) / ACCEL_TIME) * dt;
+    else if (down && power) v -= ((MAX_REVERSE + v) / REVERSE_TIME) * dt;
+    else if (v !== 0) {
+      // coasting: momentum carries the car on while drag slows it
+      const dv = (ROLL_DRAG + AIR_DRAG * Math.abs(v)) * dt;
+      v = Math.abs(v) <= dv ? 0 : v - Math.sign(v) * dv;
     }
+    this.speed = v;
     const steerIn = (this.isDown("ArrowRight") ? 1 : 0) - (this.isDown("ArrowLeft") ? 1 : 0);
     // The wheel turns gradually towards full lock and back to centre.
     const ds = steerIn - this.steerVal;
@@ -1434,7 +2002,10 @@ export class Game {
     this.steerVal += Math.abs(ds) <= maxDs ? ds : Math.sign(ds) * maxDs;
     const steer = this.steerVal;
     if (steer !== 0 && this.speed !== 0) {
-      const factor = Math.min(1, Math.abs(this.speed) / 50) * Math.sign(this.speed);
+      const sp = Math.abs(this.speed);
+      // full turn rate from 50 px/s; above that the tyres give less and the circle widens
+      const wide = 1 - (1 - TURN_FAST) * Math.min(1, Math.max(0, (sp - 50) / (MAX_SPEED - 50)));
+      const factor = Math.min(1, sp / 50) * wide * Math.sign(this.speed);
       const na = this.angle + steer * TURN_RATE * factor * dt;
       if (!this.carHits(this.x, this.y, na)) this.angle = na;
     }
@@ -1442,9 +2013,18 @@ export class Game {
       const nx = this.x + Math.cos(this.angle) * this.speed * dt;
       const ny = this.y + Math.sin(this.angle) * this.speed * dt;
       if (this.carHits(nx, ny, this.angle)) {
-        this.speed = 0;
+        const impact = Math.abs(this.speed);
         if (!this.touching) this.collisions++;
         this.touching = true;
+        if (impact > BOUNCE_SPEED) {
+          // a crash: the car bounces back, the engine cuts out for a moment, and the car is damaged
+          this.speed = -this.speed * RESTITUTION;
+          this.stun = STUN_SECONDS;
+          if (car && car.damage < MAX_DAMAGE) {
+            car.damage = Math.min(MAX_DAMAGE, car.damage + (impact - BOUNCE_SPEED) * DAMAGE_PER_SPEED);
+            if (car.damage >= MAX_DAMAGE) this.lastBonus = { text: "Car wrecked! The police are coming", t: 4 };
+          }
+        } else this.speed = 0; // a gentle touch just stops it
       } else {
         this.x = nx;
         this.y = ny;
@@ -1470,14 +2050,31 @@ export class Game {
       this.deliveries++;
       this.pickup = this.randomPoint();
     }
+    // --- offences ---
+    const mine = !this.onFoot && this.carId !== null ? this.cars[this.carId] : null;
+    const wreck = !!mine && mine.damage >= MAX_DAMAGE;
+    if (mine) {
+      if (Math.abs(this.speed) > SPEED_LIMIT) this.offence("speeding");
+      this.hitOthers(mine);
+      if (wreck) this.offence("wrecked car");
+    }
     // --- police ---
     const hunting = this.wanted > 0;
-    const chasing = this.grace <= 0 && (hunting || (!this.onFoot && Math.abs(this.speed) > SPEED_LIMIT));
+    const pursued = this.pursuitLeft > 0;
+    const chasing = this.grace <= 0 && (hunting || pursued);
     this.chasing = chasing;
+    this.wreckT = wreck && chasing ? this.wreckT + dt : 0;
     const carTile: Tile = this.nearestRoadTile(this.x, this.y);
     const chaseField = chasing ? this.distanceField(carTile) : null;
     this.police.forEach((p, i) => {
       const ox = p.x, oy = p.y;
+      // a car whose officers are out waits for them; near a wreck the police pull up instead of ramming it
+      const hold = this.officers.some((o) => o.car === p) || (wreck && chasing && Math.hypot(p.x - this.x, p.y - this.y) < DEPLOY_DIST);
+      if (p.stall > 0) p.stall -= dt;
+      if (hold || p.disabled || p.stall > 0) {
+        p.v = 0;
+        return;
+      }
       // Police cars speed up and slow down gradually too.
       const want = chasing ? POLICE_CHASE_SPEED + 8 * this.wanted : POLICE_RETURN_SPEED;
       const dv = want - p.v;
@@ -1497,11 +2094,17 @@ export class Game {
     });
     if (this.grace <= 0) {
       for (const p of this.police) {
+        if (p.disabled || p.stall > 0) continue; // out of action, or braking after being hit
         const d = Math.hypot(p.x - this.x, p.y - this.y);
         if (hunting) {
-          // wanted: an arrest, if the player is on foot or nearly stopped
+          // wanted: an arrest, if the player is on foot or nearly stopped (in a wreck the officers walk up)
           if (d < ARREST_DIST && (this.onFoot || Math.abs(this.speed) < ARREST_SPEED)) {
+            if (wreck) continue;
             this.arrest();
+            break;
+          } else if (pursued && d < CATCH_DIST && !this.onFoot && Math.abs(this.speed) >= ARREST_SPEED) {
+            // a pursued car that a police car reaches is caught, as in a plain chase
+            this.catchPlayer();
             break;
           }
         } else if (d < CATCH_DIST) {
@@ -1511,8 +2114,109 @@ export class Game {
       }
     }
     if (!this.running) return;
+    this.updateOfficers(dt, wreck && chasing);
+    if (!this.running) return;
     this.updateWanted(dt);
     this.updateHelis(dt);
+  }
+
+  /** The player's car knocking into other cars and people: each contact is an offence. */
+  private hitOthers(mine: Car) {
+    const ca = Math.cos(this.angle), sa = Math.sin(this.angle);
+    const impact = Math.abs(this.speed);
+    for (const c of this.cars) {
+      if (c === mine) continue;
+      const dx = c.x - this.x, dy = c.y - this.y;
+      const lx = dx * ca + dy * sa, ly = -dx * sa + dy * ca;
+      // the other car's box seen from the player's car (roughly: it may stand at any angle)
+      const rel = c.bodyAngle - this.angle;
+      const ex = Math.abs(Math.cos(rel)) * (CAR_LEN / 2) + Math.abs(Math.sin(rel)) * (CAR_WID / 2);
+      const ey = Math.abs(Math.sin(rel)) * (CAR_LEN / 2) + Math.abs(Math.cos(rel)) * (CAR_WID / 2);
+      const touch = Math.abs(lx) < CAR_LEN / 2 + ex - 1 && Math.abs(ly) < CAR_WID / 2 + ey - 1;
+      if (!touch) {
+        this.hitCars.delete(c.id);
+        continue;
+      }
+      if (this.hitCars.has(c.id) || impact < 8) continue;
+      this.hitCars.add(c.id);
+      this.offence("hit a car");
+      // the other car is shoved away and dented; the player's car loses some speed and is dented too
+      const l = Math.hypot(dx, dy) || 1;
+      const dir = Math.sign(this.speed) || 1;
+      let kx = (dx / l) * 0.5 + ca * dir * 0.5, ky = (dy / l) * 0.5 + sa * dir * 0.5;
+      const kl = Math.hypot(kx, ky) || 1;
+      kx /= kl; ky /= kl;
+      c.kx = kx * impact * 0.9;
+      c.ky = ky * impact * 0.9;
+      c.damage = Math.min(MAX_DAMAGE, c.damage + impact * 0.1);
+      if (impact > BOUNCE_SPEED) {
+        this.speed *= 0.8;
+        if (mine.damage < MAX_DAMAGE) {
+          mine.damage = Math.min(MAX_DAMAGE, mine.damage + (impact - BOUNCE_SPEED) * 0.04);
+          if (mine.damage >= MAX_DAMAGE) this.lastBonus = { text: "Car wrecked! The police are coming", t: 4 };
+        }
+      }
+    }
+    this.people.forEach((p, i) => {
+      const dx = p.x - this.x, dy = p.y - this.y;
+      const lx = dx * ca + dy * sa, ly = -dx * sa + dy * ca;
+      const touch = Math.abs(lx) < CAR_LEN / 2 + 3 && Math.abs(ly) < CAR_WID / 2 + 3;
+      if (!touch) {
+        this.hitPeople.delete(i);
+        return;
+      }
+      if (this.hitPeople.has(i) || impact < 8) return;
+      this.hitPeople.add(i);
+      p.stun = 3;
+      this.offence("hit a person");
+    });
+  }
+
+  /** Officers on foot: they get out of a police car that pulled up at the wreck, walk to the player and arrest them. */
+  private updateOfficers(dt: number, wreck: boolean) {
+    if (wreck && !this.officers.length && this.police.length) {
+      let best = this.police[0], bd = Infinity;
+      for (const p of this.police) {
+        if (p.disabled) continue;
+        const d = Math.hypot(p.x - this.x, p.y - this.y);
+        if (d < bd) { bd = d; best = p; }
+      }
+      if (bd < Infinity && (bd < DEPLOY_DIST || this.wreckT > WRECK_WAIT)) {
+        const a = Math.atan2(this.y - best.y, this.x - best.x);
+        // one from each side of the police car; from far away they run
+        const v = bd > 120 ? Math.max(OFFICER_RUN, bd / 5) : OFFICER_SPEED;
+        for (const side of [-1, 1]) {
+          this.officers.push({ x: best.x - Math.sin(a) * 8 * side, y: best.y + Math.cos(a) * 8 * side, angle: a, phase: side > 0 ? 0 : Math.PI, t: 0, v, car: best });
+        }
+      }
+    }
+    if (!this.officers.length) return;
+    if (!wreck && !this.onFoot) {
+      // the suspect drove off in another car: back to the patrol car
+      this.officers = [];
+      return;
+    }
+    let reached = false;
+    this.officers.forEach((o, i) => {
+      o.t += dt;
+      // each walks up to their own side of the player
+      const side = i % 2 ? 1 : -1;
+      const tx = this.x - Math.sin(this.angle) * 5 * side, ty = this.y + Math.cos(this.angle) * 5 * side;
+      const dx = tx - o.x, dy = ty - o.y;
+      const d = Math.hypot(dx, dy);
+      const v = this.onFoot ? Math.max(o.v, OFFICER_RUN) : o.v;
+      if (d > 1.5) {
+        const step = Math.min(d, v * dt);
+        o.x += (dx / d) * step;
+        o.y += (dy / d) * step;
+        let da = Math.atan2(dy, dx) - o.angle;
+        da = Math.atan2(Math.sin(da), Math.cos(da));
+        o.angle += da * (1 - Math.exp(-dt * 10));
+        o.phase += v * dt * 0.3;
+      }
+      if (Math.hypot(this.x - o.x, this.y - o.y) <= OFFICER_REACH && o.t >= OFFICER_MIN_SECONDS) reached = true;
+    });
+    if (reached && this.grace <= 0) this.arrest();
   }
 
   /** The road tile under a point, or the nearest one around it (the player may be on a sidewalk). */
@@ -1619,32 +2323,36 @@ export class Game {
   draw() {
     this.drawMinimap();
     if (this.renderer) {
+      const hidden = this.grace > 0 && Math.floor(this.grace * 10) % 2 === 0;
+      const mine = !this.onFoot && this.carId !== null ? this.cars[this.carId] : null;
+      const first = this.cameraMode === "first";
       this.renderer.render({
         camera: this.cam,
         look: this.look,
         time: performance.now() / 1000,
-        car: {
-          x: this.x, y: this.y, angle: this.angle,
-          visible: !this.onFoot && !(this.grace > 0 && Math.floor(this.grace * 10) % 2 === 0),
-          carrying: !this.pickup && !!this.target,
-          color: this.carId !== null && this.cars[this.carId] ? this.cars[this.carId].color : "#dc3824",
-          firstPerson: this.cameraMode === "first",
-        },
-        walker: this.onFoot
+        near: first || (this.cameraMode === "view" && this.viewTarget !== "city") ? 0.6 : 2,
+        car: mine
           ? {
-              x: this.x, y: this.y, angle: this.angle, phase: this.walkPhase, moving: Math.abs(this.speed) > 1,
-              visible: this.cameraMode !== "first" && !(this.grace > 0 && Math.floor(this.grace * 10) % 2 === 0),
-              carrying: !this.pickup && !!this.target,
+              x: this.x, y: this.y, angle: this.angle, visible: !hidden, carrying: !this.pickup && !!this.target,
+              color: wreckColor(mine), kind: carKind(mine.id), spin: this.spinOf("c" + mine.id), steer: this.steerVal * Math.min(1, 0.35 + Math.abs(this.speed) / 120), firstPerson: first,
             }
           : null,
-        cars: this.cars.filter((c) => this.onFoot || c.id !== this.carId).map((c) => ({ x: c.x, y: c.y, angle: c.bodyAngle, color: c.color })),
-        police: this.police.map((p, i) => ({ x: p.x, y: p.y, angle: this.policeAngles[i] || 0 })),
+        walker: this.onFoot
+          ? {
+              x: this.x, y: this.y, z: this.groundZ(this.x, this.y), angle: this.angle, phase: this.walkPhase, stride: Math.min(1.45, Math.abs(this.speed) / WALK_SPEED),
+              visible: !first && !hidden, carrying: !this.pickup && !!this.target,
+            }
+          : null,
+        cars: this.cars.filter((c) => c !== mine).map((c) => ({ x: c.x, y: c.y, angle: c.bodyAngle, color: wreckColor(c), kind: carKind(c.id), spin: this.spinOf("c" + c.id) })),
+        police: this.police.map((p, i) => ({ x: p.x, y: p.y, angle: this.policeAngles[i] || 0, spin: this.spinOf("p" + i), flashing: !p.disabled && this.running && (this.chasing || this.wanted > 0), disabled: p.disabled })),
         pickup: this.pickup,
         target: this.target,
-        people: this.people.map((p) => ({ x: p.x, y: p.y, angle: p.angle, phase: p.phase, color: p.color })),
+        people: this.people.map((p, i) => ({ x: p.x, y: p.y, angle: p.angle, phase: p.stun && p.stun > 0 ? 0 : p.phase, color: p.color, id: i + 1 })),
+        officers: this.officers.map((o) => ({ x: o.x, y: o.y, angle: o.angle, phase: o.phase })),
         helicopters: this.helis.map((h) => ({ x: h.x, y: h.y, z: h.z, angle: h.angle, rotor: h.rotor })),
         stores: this.stores.map((st) => ({ x: st.x, y: st.y, face: st.face, open: st.cooldown <= 0 })),
         station: { x: this.station.x, y: this.station.y, face: this.station.face },
+        tracer: this.tracer && performance.now() - this.tracer.at < TRACER_SECONDS * 1000 ? this.tracer : null,
       });
       return;
     }
@@ -1655,7 +2363,10 @@ export class Game {
     const g = this.ctx;
     if (!g) return;
     // ground / roads; the view follows the car over the big city
-    g.setTransform(1, 0, 0, 1, 0, 0);
+    // the 2D view is a fixed 960 x 640 window on the city, scaled to cover the canvas
+    const cw = g.canvas.width, chh = g.canvas.height;
+    const fit = Math.max(cw / W, chh / H);
+    g.setTransform(fit, 0, 0, fit, (cw - W * fit) / 2, (chh - H * fit) / 2);
     g.fillStyle = "#3b3f45";
     g.fillRect(0, 0, W, H);
     const vx = Math.max(0, Math.min(WORLD_W - W, this.x - W / 2));
@@ -1781,6 +2492,12 @@ export class Game {
       g.fillStyle = p.color;
       g.beginPath();
       g.arc(p.x, p.y, 3.5, 0, Math.PI * 2);
+      g.fill();
+    }
+    for (const o of this.officers) {
+      g.fillStyle = "#1d2a5c";
+      g.beginPath();
+      g.arc(o.x, o.y, 4, 0, Math.PI * 2);
       g.fill();
     }
     for (const st of this.stores) {

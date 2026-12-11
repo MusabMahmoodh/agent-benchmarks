@@ -102,6 +102,31 @@ export class SoundEngine {
     this.sirenGain.gain.setTargetAtTime(this.sirenOn ? 0.12 : 0, t, 0.03);
   }
 
+  /** A gunshot: a short burst of filtered noise. */
+  shot() {
+    const ctx = this.ctx;
+    if (!ctx || !this.master || !this.enabled) return;
+    try {
+      const n = Math.floor(ctx.sampleRate * 0.18);
+      const buf = ctx.createBuffer(1, n, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < n; i++) data[i] = (Math.random() * 2 - 1) * Math.exp((-i / n) * 7);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const lp = ctx.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.value = 2400;
+      const g = ctx.createGain();
+      g.gain.value = 0.5;
+      src.connect(lp);
+      lp.connect(g);
+      g.connect(this.master);
+      src.start();
+    } catch {
+      /* no audio */
+    }
+  }
+
   /** Silence everything immediately (round over). */
   silence() {
     this.engineOn = false;

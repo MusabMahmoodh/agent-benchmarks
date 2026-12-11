@@ -18,9 +18,20 @@ glob TILE: int = 32,
      SPEED_LIMIT: float = 150.0,
      TOP_SPEED: float = 260.0,
      REVERSE_SPEED: float = 90.0,
-     ACCEL: float = 170.0,
+     ACCEL: float = 135.0,
+     ACCEL_FADE: float = 1.3,
+     REVERSE_ACCEL: float = 100.0,
      BRAKE: float = 420.0,
-     DRAG: float = 90.0,
+     DRAG: float = 12.0,
+     DRAG_K: float = 0.45,
+     FRAME_SLOW: float = 0.3,
+     TURN_EASY: float = 90.0,
+     TURN_FAST: float = 0.55,
+     BOUNCE_MIN: float = 50.0,
+     BOUNCE: float = 0.35,
+     REBOUND_RATE: float = 2400.0,
+     STALL_SECONDS: float = 0.45,
+     CRASH_DAMAGE: float = 40.0,
      TURN_RATE: float = 2.8,
      CAR_RADIUS: float = 9.0,
      POLICE_SPEED: float = 175.0,
@@ -51,7 +62,20 @@ glob TILE: int = 32,
      HELI_ACCEL: float = 220.0,
      HELI_SPAWN_DIST: float = 560.0,
      HELI_HEIGHT: float = 95.0,
-     WANTED_POLICE_BOOST: float = 10.0;
+     WANTED_POLICE_BOOST: float = 10.0,
+     PURSUIT_SECONDS: float = 60.0,
+     RESPONSE_SECONDS: float = 3.5,
+     OFFICER_SPEED: float = 19.0,
+     OFFICER_STOP: float = 58.0,
+     OFFICER_REACH: float = 11.0,
+     ARREST_WALK: float = 2.5,
+     HIT_SPEED: float = 12.0,
+     HIT_DAMAGE: float = 12.0,
+     SHOT_RANGE: float = 200.0,
+     SHOT_ARC: float = 0.2617,
+     POLICE_HITS: int = 3,
+     FLEE_SECONDS: float = 6.0,
+     SHOT_FLASH: float = 0.12;
 
 obj Rng {
     has state: int = 1;
@@ -71,7 +95,18 @@ obj Police {
         home_x: float = 0.0,
         home_y: float = 0.0,
         angle: float = 0.0,
-        speed: float = 0.0;
+        speed: float = 0.0,
+        parked: bool = False,
+        hits: int = 0,
+        disabled: bool = False;
+}
+
+obj Officer {
+    has x: float = 0.0,
+        y: float = 0.0,
+        angle: float = 0.0,
+        phase: float = 0.0,
+        side: float = 1.0;
 }
 
 obj Car {
@@ -87,7 +122,11 @@ obj Car {
         dc: int = 1,
         dr: int = 0,
         stuck: float = 0.0,
-        ghost: float = 0.0;
+        ghost: float = 0.0,
+        damage: float = 0.0,
+        hit_cd: float = 0.0,
+        push_x: float = 0.0,
+        push_y: float = 0.0;
 }
 
 obj Person {
@@ -95,6 +134,7 @@ obj Person {
         y: float = 0.0,
         angle: float = 0.0,
         speed: float = 25.0,
+        pace: float = 0.0,
         ci: int = 0,
         ri: int = 0,
         sx: int = 1,
@@ -104,6 +144,10 @@ obj Person {
         psx: int = 1,
         psy: int = 1,
         phase: float = 0.0,
+        hit_cd: float = 0.0,
+        push_x: float = 0.0,
+        push_y: float = 0.0,
+        flee: float = 0.0,
         shirt: list[float] = [],
         pants: list[float] = [];
 }
@@ -113,6 +157,8 @@ obj Heli {
         y: float = 0.0,
         angle: float = 0.0,
         speed: float = 0.0,
+        vx: float = 0.0,
+        vy: float = 0.0,
         orbit: float = 0.0;
 }
 
@@ -146,6 +192,10 @@ obj Game {
         speed: float = 0.0,
         steer: float = 0.0,
         turn_left: float = 99.0,
+        slow_left: float = 9999.0,
+        rebound: bool = False,
+        bounce: float = 0.0,
+        stall: float = 0.0,
         score: int = 0,
         elapsed: float = 0.0,
         lives: int = 3,
@@ -182,7 +232,20 @@ obj Game {
         heli_timer: float = 0.0,
         stores: list[Store] = [],
         station: Store = Store(kind="police"),
-        weapon: str = "";
+        weapon: str = "",
+        pursuit_left: float = 0.0,
+        pursuit_reason: str = "",
+        was_speeding: bool = False,
+        officers: list[Officer] = [],
+        officer_time: float = 0.0,
+        ammo: int = 0,
+        shots: int = 0,
+        hits: int = 0,
+        shot_left: float = 0.0,
+        shot_x: float = 0.0,
+        shot_y: float = 0.0,
+        shot_angle: float = 0.0,
+        shot_len: float = 0.0;
 
     def build_city;
     def reset_round;
@@ -203,6 +266,10 @@ obj Game {
     def end_round;
     def time_left -> float;
     def radius -> float;
+    def damage -> float;
+    def wrecked -> bool;
+    def slow(amount: float) -> float;
+    def turn_factor -> float;
     def setup_cars;
     def lane_ok(x0: float, y0: float, x1: float, y1: float) -> bool;
     def free_spot(px: float, py: float, min_dist: float) -> bool;
@@ -227,6 +294,18 @@ obj Game {
     def near_store -> int;
     def steal_weapon(k: int) -> bool;
     def use_key -> bool;
+    def offence(reason: str);
+    def end_pursuit;
+    def pursuit_active -> bool;
+    def wreck_mode -> bool;
+    def wreck_car;
+    def hit_things(dt: float);
+    def move_officers(dt: float);
+    def store_weapon -> str;
+    def can_fire -> bool;
+    def fire -> bool;
+    def shot_reach(tx: float, ty: float, rad: float) -> float;
+    def prompt -> str;
 }
 
 def make_game(seed: int) -> Game;

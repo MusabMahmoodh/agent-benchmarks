@@ -29,6 +29,7 @@ impl page -> JsxPage {
     has su_pass: str = "";
     has li_name: str = "";
     has li_pass: str = "";
+    has menu_open: bool = True;
 
     async def load_best {
         if user == "" {
@@ -126,6 +127,19 @@ impl page -> JsxPage {
     }
 
     async can with entry {
+        js_global("document").body.classList.add("menu-open");
+        await load_board();
+        tries = 0;
+        while tries < 20
+            and len(rows) > 0
+            and not js_global("document").querySelector("[data-testid=leaderboard-row]")
+        {
+            tries += 1;
+            painted = new(
+                js_global("Promise"), lambda (done: any) { js_global("setTimeout")(done, 30); }
+            );
+            await painted;
+        }
         install(
             js_global("document").querySelector("[data-testid=game-canvas]"),
             seed_from_url(),
@@ -138,32 +152,60 @@ impl page -> JsxPage {
         }
         user = who;
         await load_best();
-        await load_board();
     }
 
-    return <div class="layout">
-        <section class="stage">
-            <h1>Gridlock Courier</h1>
-            <div class="screen">
-                <canvas data-testid="game-canvas" width="960" height="640"></canvas>
-                <canvas
-                    data-testid="minimap"
-                    class="minimap"
-                    width="232"
-                    height="160"
-                    aria-label="City map"
-                ></canvas>
+    def show_menu(open: bool) {
+        menu_open = open;
+        js_global("document").body.classList.toggle("menu-open", open);
+        active = js_global("document").activeElement;
+        if active and str(active.tagName or "") == "BUTTON" {
+            active.blur();
+        }
+    }
+
+    return <div class="app">
+        <canvas data-testid="game-canvas" class="game" aria-label="Game"></canvas>
+        <canvas
+            data-testid="minimap"
+            class="minimap"
+            width="232"
+            height="160"
+            aria-label="City map"
+        ></canvas>
+        <button
+            type="button"
+            data-testid="menu-toggle"
+            class="menu-toggle"
+            aria-expanded={"true" if menu_open else "false"}
+            onClick={lambda { show_menu(not menu_open); }}
+        >{"Close menu" if menu_open else "Menu"}</button>
+        <aside data-testid="menu" class={"menu" if menu_open else "menu hidden"}>
+            <div class="panel brand">
+                <h1>Gridlock Courier</h1>
+                <p
+                    class="tagline"
+                >Pick up packages and deliver them fast. Mind the speed limit: the police are watching.</p>
+                <button
+                    type="button"
+                    class="primary"
+                    data-testid="start-button"
+                    onClick={lambda {
+                        start_round();
+                        show_menu(False);
+                    }}
+                >Start round</button>
+                <ul class="keys">
+                    <li><kbd>Arrows</kbd> drive or walk</li>
+                    <li><kbd>E</kbd> get in or out, steal</li>
+                    <li><kbd>Shift</kbd> run</li>
+                    <li><kbd>C</kbd> camera</li>
+                </ul>
             </div>
-            <div class="controls">
-                <button type="button" onClick={lambda { start_round(); }}>Start round</button>
-                <span
-                >Arrow keys drive or walk. E gets in or out of a car (any free car can be stolen), Shift runs, C switches the camera.</span>
-            </div>
-        </section>
-        <aside class="side">
-            <div class={"panel" if user != "" else "panel hidden"}>
-                <p>Signed in as <strong data-testid="current-user">{user}</strong></p>
-                <p>Your best: <strong data-testid="my-best">{best}</strong></p>
+            <div class={"panel account" if user != "" else "panel account hidden"}>
+                <div>
+                    <p>Signed in as <strong data-testid="current-user">{user}</strong></p>
+                    <p>Your best: <strong data-testid="my-best">{best}</strong></p>
+                </div>
                 <button
                     type="button"
                     data-testid="logout-button"
@@ -171,48 +213,54 @@ impl page -> JsxPage {
                 >Log out</button>
             </div>
             <div class={"panel hidden" if user != "" else "panel"}>
-                <form onSubmit={do_signup}>
-                    <h2>Sign up</h2>
-                    <input
-                        data-testid="signup-username"
-                        placeholder="username"
-                        autocomplete="username"
-                        value={su_name}
-                        onInput={lambda (e: any) { su_name = e.target.value; }}
-                    />
-                    <input
-                        data-testid="signup-password"
-                        type="password"
-                        placeholder="password (8+ characters)"
-                        autocomplete="new-password"
-                        value={su_pass}
-                        onInput={lambda (e: any) { su_pass = e.target.value; }}
-                    />
-                    <button
-                        type="submit"
-                        data-testid="signup-submit"
-                        disabled={busy}
-                    >Sign up</button>
-                </form>
-                <form onSubmit={do_login}>
-                    <h2>Log in</h2>
-                    <input
-                        data-testid="login-username"
-                        placeholder="username"
-                        autocomplete="username"
-                        value={li_name}
-                        onInput={lambda (e: any) { li_name = e.target.value; }}
-                    />
-                    <input
-                        data-testid="login-password"
-                        type="password"
-                        placeholder="password"
-                        autocomplete="current-password"
-                        value={li_pass}
-                        onInput={lambda (e: any) { li_pass = e.target.value; }}
-                    />
-                    <button type="submit" data-testid="login-submit" disabled={busy}>Log in</button>
-                </form>
+                <div class="forms">
+                    <form onSubmit={do_signup}>
+                        <h2>Sign up</h2>
+                        <input
+                            data-testid="signup-username"
+                            placeholder="username"
+                            autocomplete="username"
+                            value={su_name}
+                            onInput={lambda (e: any) { su_name = e.target.value; }}
+                        />
+                        <input
+                            data-testid="signup-password"
+                            type="password"
+                            placeholder="8+ characters"
+                            autocomplete="new-password"
+                            value={su_pass}
+                            onInput={lambda (e: any) { su_pass = e.target.value; }}
+                        />
+                        <button
+                            type="submit"
+                            data-testid="signup-submit"
+                            disabled={busy}
+                        >Sign up</button>
+                    </form>
+                    <form onSubmit={do_login}>
+                        <h2>Log in</h2>
+                        <input
+                            data-testid="login-username"
+                            placeholder="username"
+                            autocomplete="username"
+                            value={li_name}
+                            onInput={lambda (e: any) { li_name = e.target.value; }}
+                        />
+                        <input
+                            data-testid="login-password"
+                            type="password"
+                            placeholder="password"
+                            autocomplete="current-password"
+                            value={li_pass}
+                            onInput={lambda (e: any) { li_pass = e.target.value; }}
+                        />
+                        <button
+                            type="submit"
+                            data-testid="login-submit"
+                            disabled={busy}
+                        >Log in</button>
+                    </form>
+                </div>
                 <p data-testid="auth-error" class={"error" if error != "" else "error hidden"}>
                     {error}
                 </p>
