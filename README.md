@@ -10,3 +10,4 @@ The same application built from scratch by a headless coding agent in two stacks
 | Gridlock Courier: an original top-down city courier game in the browser, with accounts and a leaderboard | 4 | `nextjs-16.5.0`, `neojac-0.5.8` | [gridlock-courier/results.md](gridlock-courier/results.md) |
 | Drop: a ticket drop: many buyers racing for a limited stock of tickets at once (write contention) | 3 | `nextjs-16.5.1`, `neojac-0.6.2` | [drop/results.md](drop/results.md) |
 | Canvas: a shared whiteboard under colliding edits (realtime fan-out to every open client) | 3 | `nextjs-16.5.1`, `neojac-0.6.2` | [canvas/results.md](canvas/results.md) |
+| Helpdesk: a support desk whose AI assistant drafts answers through a slow, failing model (1,000 calls in flight while the app stays fast) | 3 | `nextjs (not run yet)`, `neojac-0.6.5` | [helpdesk/results.md](helpdesk/results.md) |

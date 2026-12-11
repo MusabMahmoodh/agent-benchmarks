@@ -1,0 +1,11 @@
+import { Pool } from "/opt/helpdesk/node_modules/undici/index.js";
+const [,, base, path, method = "GET", conc = "50", total = "2000", body, token] = process.argv;
+const pool = new Pool(base, { connections: 256, pipelining: 1 });
+let i = 0; const ms = []; const st = {};
+const worker = async () => { while (i < +total) { i++; const s = performance.now(); try { const r = await pool.request({ method, path, headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) }, body: body || undefined }); await r.body.arrayBuffer(); st[r.statusCode] = (st[r.statusCode] || 0) + 1; } catch (e) { st[e.code || e.message] = (st[e.code || e.message] || 0) + 1; } ms.push(performance.now() - s); } };
+const t0 = performance.now();
+await Promise.all([...Array(+conc)].map(worker));
+ms.sort((a, b) => a - b);
+const p = (q) => ms[Math.min(ms.length - 1, Math.floor(q * ms.length))].toFixed(1);
+console.log(`${ms.length} reqs in ${((performance.now() - t0) / 1000).toFixed(2)}s p50 ${p(0.5)} p95 ${p(0.95)} p99 ${p(0.99)} max ${p(1)}`, st);
+await pool.close();
