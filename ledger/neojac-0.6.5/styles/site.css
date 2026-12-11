@@ -1,0 +1,29 @@
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: #f4f5f7; color: #1d2330; }
+.app { max-width: 760px; margin: 0 auto; padding: 24px 16px 64px; }
+h1 { font-size: 1.6rem; margin: 0 0 16px; }
+h2 { font-size: 1.1rem; margin: 0 0 12px; }
+.card { background: #fff; border-radius: 10px; padding: 18px 20px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+.row { display: flex; gap: 16px; flex-wrap: wrap; }
+.row > .card { flex: 1 1 300px; }
+label { display: block; font-size: .85rem; color: #555; margin: 8px 0 4px; }
+input { width: 100%; padding: 8px 10px; font-size: 1rem; border: 1px solid #c8ccd4; border-radius: 6px; }
+button { margin-top: 12px; padding: 8px 16px; font-size: 1rem; border: 0; border-radius: 6px; background: #2952cc; color: #fff; cursor: pointer; }
+button:disabled { background: #8ea2dd; cursor: default; }
+button.link { background: none; color: #2952cc; padding: 0; margin: 0; }
+.top { display: flex; justify-content: space-between; align-items: center; }
+.balance { font-size: 2.2rem; font-weight: 600; }
+.muted { color: #777; font-size: .85rem; }
+.error { color: #b3261e; min-height: 1.2em; margin: 8px 0; }
+.notice { color: #1b7a3a; min-height: 1.2em; }
+ul.entries { list-style: none; padding: 0; margin: 0; }
+ul.entries li { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #eee; }
+.amt-in { color: #1b7a3a; font-weight: 600; }
+.amt-out { color: #b3261e; font-weight: 600; }
+select { width: 100%; padding: 8px 10px; font-size: 1rem; border: 1px solid #c8ccd4; border-radius: 6px; background: #fff; }
+ul.balances { list-style: none; padding: 0; margin: 8px 0 0; display: flex; gap: 18px; flex-wrap: wrap; color: #444; }
+.row2 { display: flex; gap: 12px; }
+.row2 > div { flex: 1; }
+.quote { margin-top: 12px; padding: 10px 12px; background: #f0f4ff; border-radius: 6px; }
+table.admin { width: 100%; border-collapse: collapse; }
+table.admin td { padding: 4px 6px; border-bottom: 1px solid #eee; }
