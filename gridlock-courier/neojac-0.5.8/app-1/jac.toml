@@ -1,0 +1,16 @@
+[project]
+name = "gridlock"
+
+[packages]
+courier_auth = { path = "plugins/courier_auth" }
+
+[auth]
+plugin = "courier_auth"
+
+[spaces.site.ui]
+plugin = "dom"
+
+[spaces.site.document]
+title = "Gridlock Courier"
+lang = "en"
+noscript = "Gridlock Courier needs JavaScript."

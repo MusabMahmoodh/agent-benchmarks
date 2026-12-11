@@ -1,0 +1,15 @@
+import { createRequire } from "node:module";
+const require = createRequire("/opt/bench/tests/package.json");
+const { chromium } = require("playwright");
+const url = process.argv[2] || "http://127.0.0.1:8080/?seed=7";
+const script = process.argv[3] || "";
+const b = await chromium.launch();
+const p = await b.newPage({ viewport: { width: 1280, height: 900 } });
+p.on("console", (m) => console.log("console:", m.type(), m.text()));
+p.on("pageerror", (e) => console.log("pageerror:", e.message, e.stack));
+await p.goto(url, { waitUntil: "load" });
+await p.waitForTimeout(1500);
+console.log("game?", await p.evaluate(() => typeof window.game));
+if (script) console.log(await p.evaluate(script));
+if (process.env.SHOT) await p.screenshot({ path: process.env.SHOT, fullPage: true });
+await b.close();
