@@ -11,3 +11,9 @@ The same application built from scratch by a headless coding agent in two stacks
 | Drop: a ticket drop: many buyers racing for a limited stock of tickets at once (write contention) | 3 | `nextjs-16.5.1`, `neojac-0.6.2` | [drop/results.md](drop/results.md) |
 | Canvas: a shared whiteboard under colliding edits (realtime fan-out to every open client) | 3 | `nextjs-16.5.1`, `neojac-0.6.2` | [canvas/results.md](canvas/results.md) |
 | Ledger: a double-entry wallet: transfers, currencies with expiring quotes, fraud rules, exact books under 2,000 transfers a second with kill -9 and a freeze | 3 | `nextjs-16.5.1`, `neojac-0.6.5` | [ledger/results.md](ledger/results.md) |
+
+## Other measurements
+
+| Study | What it measures |
+|---|---|
+| [neojac-patterns](neojac-patterns/README.md) | What the patterns used in the neojac apps above cost at run time: one small service, one pattern changed at a time (neojac 0.6.6 and 0.6.7) |

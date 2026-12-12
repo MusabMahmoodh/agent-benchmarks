@@ -1,0 +1,9 @@
+/pp/nj/.local/bin/neojac
+neojac 0.6.6 (linux-x86_64, 65c0e3b8ad9b)
+neojac collects anonymous usage statistics: which commands run, the codes of the
+diagnostics they report, and neojac's version and platform. No file names, no
+source, no arguments. The totals are public at telemetry.neojac.dev. Nothing has
+been sent.
+  neojac telemetry        show what is recorded on this machine
+  neojac telemetry off    stop recording and delete what is recorded
+  neojac docs telemetry   everything that is collected, and why

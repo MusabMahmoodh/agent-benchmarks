@@ -1,0 +1,259 @@
+S3 build rc=0 6s
+S4 build rc=0 6s
+G0 call same answers 137
+  transfers true/false: 98 22 audit [200, {'accounts': 10, 'total': 1000, 'txs': 123}] recent rows 12
+S3 call same answers 137
+S4 call same answers 137
+FAIL {"variant": "S0", "op": "transfer", "conc": 1, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S3", "op": "transfer", "conc": 1, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S2", "op": "transfer", "conc": 1, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S4", "op": "transfer", "conc": 1, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S0", "op": "transfer", "conc": 8, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S3", "op": "transfer", "conc": 8, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S2", "op": "transfer", "conc": 8, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S4", "op": "transfer", "conc": 8, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S0", "op": "transfer", "conc": 64, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S3", "op": "transfer", "conc": 64, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S2", "op": "transfer", "conc": 64, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S4", "op": "transfer", "conc": 64, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S0", "op": "transfer", "conc": 1, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S3", "op": "transfer", "conc": 1, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S2", "op": "transfer", "conc": 1, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S4", "op": "transfer", "conc": 1, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S0", "op": "transfer", "conc": 8, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S3", "op": "transfer", "conc": 8, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S2", "op": "transfer", "conc": 8, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S4", "op": "transfer", "conc": 8, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S0", "op": "transfer", "conc": 64, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S3", "op": "transfer", "conc": 64, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S2", "op": "transfer", "conc": 64, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S4", "op": "transfer", "conc": 64, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S0", "op": "transfer", "conc": 1, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S3", "op": "transfer", "conc": 1, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S2", "op": "transfer", "conc": 1, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S4", "op": "transfer", "conc": 1, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S0", "op": "transfer", "conc": 8, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S3", "op": "transfer", "conc": 8, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S2", "op": "transfer", "conc": 8, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S4", "op": "transfer", "conc": 8, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S0", "op": "transfer", "conc": 64, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S3", "op": "transfer", "conc": 64, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S2", "op": "transfer", "conc": 64, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+FAIL {"variant": "S4", "op": "transfer", "conc": 64, "n": "t8"} thon3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+GROUP-DONE batch bad=36 4s
+run 1 one process  /pp/diag/bin/two: transactions 547 slowest 5.01 s, errors 2 ['database is locked']
+Traceback (most recent call last):
+  File "two.jac", line 38, in <module>
+  File "/pp/cache/store/58f94d63035d447f2b200952c4071134/rt/stdlib/sqlite3/impl/__init__.connection.impl.jac", line 227, in execute
+    cur._execute(False, sql, parameters);
+  File "/pp/cache/store/58f94d63035d447f2b200952c4071134/rt/stdlib/sqlite3/impl/__init__.cursor.impl.jac", line 204, in _execute
+    ran = self._step_with(st, second);
+  File "/pp/cache/store/58f94d63035d447f2b200952c4071134/rt/stdlib/sqlite3/impl/__init__.cursor.impl.jac", line 247, in _step_with
+    _raise_db_error(db);
+  File "/pp/cache/store/58f94d63035d447f2b200952c4071134/rt/stdlib/sqlite3/impl/__init__.impl.jac", line 111, in _raise_db_error
+    raise err;
+OperationalError: database is locked
+run 1 two processes /pp/diag/bin/two: A transactions 665 slowest 5.01 s, errors 2 ['database is locked'] | B 
+run 1 one process  python3 /pp/diag/two.py: transactions 335249 slowest 3.04 s, errors 0 []
+run 1 two processes python3 /pp/diag/two.py: A transactions 193490 slowest 4.54 s, errors 0 [] | B transactions 196052 slowest 5.01 s, errors 2 ['database is locked']
+run 2 one process  /pp/diag/bin/two: transactions 752 slowest 5.01 s, errors 2 ['database is locked']
+Traceback (most recent call last):
+  File "two.jac", line 36, in <module>
+  File "two.jac", line 11, in opened
+  File "/pp/cache/store/58f94d63035d447f2b200952c4071134/rt/stdlib/sqlite3/impl/__init__.connection.impl.jac", line 227, in execute
+    cur._execute(False, sql, parameters);
+  File "/pp/cache/store/58f94d63035d447f2b200952c4071134/rt/stdlib/sqlite3/impl/__init__.cursor.impl.jac", line 204, in _execute
+    ran = self._step_with(st, second);
+  File "/pp/cache/store/58f94d63035d447f2b200952c4071134/rt/stdlib/sqlite3/impl/__init__.cursor.impl.jac", line 247, in _step_with
+    _raise_db_error(db);
+  File "/pp/cache/store/58f94d63035d447f2b200952c4071134/rt/stdlib/sqlite3/impl/__init__.impl.jac", line 111, in _raise_db_error
+    raise err;
+OperationalError: database is locked
+run 2 two processes /pp/diag/bin/two: A  | B transactions 812 slowest 5.01 s, errors 2 ['database is locked']
+run 2 one process  python3 /pp/diag/two.py: transactions 261201 slowest 3.64 s, errors 0 []
+run 2 two processes python3 /pp/diag/two.py: A transactions 102809 slowest 2.83 s, errors 0 [] | B transactions 157530 slowest 2.34 s, errors 0 []
+run 3 one process  /pp/diag/bin/two: transactions 1047 slowest 10.02 s, errors 2 ['database is locked']
+run 3 two processes /pp/diag/bin/two: A transactions 229 slowest 5.03 s, errors 2 ['database is locked'] | B transactions 770 slowest 5.01 s, errors 1 ['database is locked']
+run 3 one process  python3 /pp/diag/two.py: transactions 340896 slowest 3.74 s, errors 0 []
+run 3 two processes python3 /pp/diag/two.py: A transactions 138077 slowest 5.01 s, errors 4 ['database is locked'] | B transactions 230314 slowest 3.44 s, errors 0 []
+TWO-DONE

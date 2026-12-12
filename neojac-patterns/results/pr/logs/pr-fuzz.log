@@ -1,0 +1,16 @@
+fz-base: ok seed 1: 400 steps {'make': 33, 'allow': 22, 'put': 153, 'unlink': 19, 'back': 33, 'link': 53, 'drop': 25, 'bump': 44, 'fail': 18}, 8 nodes, 11 edges, 3 grants checked in the store
+fz-m1: FAIL seed 1 step 8 after back field other server server 1: got-want ['P k0  2 False 0 0'] want-got ['P k0  1 False 0 0']
+fz-m2: ok seed 1: 400 steps {'make': 33, 'allow': 22, 'put': 153, 'unlink': 19, 'back': 33, 'link': 53, 'drop': 25, 'bump': 44, 'fail': 18}, 8 nodes, 11 edges, 3 grants checked in the store
+fz-m3: FAIL seed 1 step 21 after put server 0: got-want ['E k2 k2 1'] want-got []
+fz-base: ok seed 2: 400 steps {'make': 28, 'bump': 33, 'back': 44, 'drop': 22, 'put': 166, 'unlink': 20, 'allow': 18, 'fail': 16, 'link': 53}, 6 nodes, 8 edges, 5 grants checked in the store
+fz-m1: FAIL seed 2 step 14 after back edge same server server 0: got-want ['E k4 k1 2'] want-got ['E k4 k1 1']
+fz-m2: FAIL seed 2 stored grants (stored, wanted): {'k23': (None, 0), 'k26': (None, 0)}
+fz-m3: FAIL seed 2 step 63 after make server 0: got-want ['E k0 k0 2'] want-got []
+fz-head: ok seed 1: 600 steps {'make': 41, 'allow': 32, 'put': 235, 'unlink': 29, 'back': 59, 'link': 86, 'drop': 35, 'bump': 59, 'fail': 24}, 6 nodes, 10 edges, 2 grants checked in the store
+fz-head: ok seed 2: 600 steps {'make': 37, 'bump': 62, 'back': 64, 'drop': 30, 'put': 243, 'unlink': 31, 'allow': 25, 'fail': 28, 'link': 80}, 7 nodes, 3 edges, 4 grants checked in the store
+fz-head: ok seed 3: 600 steps {'make': 35, 'back': 52, 'link': 93, 'drop': 29, 'put': 235, 'bump': 55, 'unlink': 27, 'fail': 36, 'allow': 38}, 6 nodes, 7 edges, 3 grants checked in the store
+fz-head: ok seed 4: 600 steps {'make': 47, 'put': 222, 'bump': 69, 'drop': 29, 'unlink': 20, 'back': 77, 'link': 88, 'allow': 22, 'fail': 26}, 18 nodes, 31 edges, 13 grants checked in the store
+fz-head: ok seed 5: 600 steps {'make': 37, 'put': 253, 'link': 79, 'bump': 65, 'back': 55, 'drop': 25, 'fail': 29, 'allow': 27, 'unlink': 30}, 12 nodes, 13 edges, 9 grants checked in the store
+fz-head: ok seed 6: 600 steps {'make': 39, 'put': 245, 'bump': 54, 'unlink': 25, 'back': 63, 'link': 88, 'fail': 27, 'allow': 31, 'drop': 28}, 11 nodes, 14 edges, 5 grants checked in the store
+fz-head: ok seed 7: 600 steps {'make': 39, 'link': 85, 'put': 246, 'bump': 54, 'back': 43, 'fail': 34, 'unlink': 29, 'allow': 35, 'drop': 35}, 4 nodes, 1 edges, 1 grants checked in the store
+fz-head: ok seed 8: 600 steps {'make': 37, 'put': 228, 'link': 90, 'fail': 34, 'bump': 54, 'back': 69, 'unlink': 25, 'drop': 32, 'allow': 31}, 5 nodes, 6 edges, 5 grants checked in the store

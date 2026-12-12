@@ -1,0 +1,20 @@
+neojac rows/s 3166.6 commits/s 115.4 mean batch 27.44 max batch 64
+cpython rows/s 6098.8 commits/s 191.0 mean batch 31.93 max batch 37
+neojac rows/s 3425.2 commits/s 125.8 mean batch 27.23 max batch 64
+cpython rows/s 6200.0 commits/s 194.0 mean batch 31.96 max batch 42
+neojac rows/s 3410.6 commits/s 114.0 mean batch 29.92 max batch 64
+cpython rows/s 5020.4 commits/s 157.2 mean batch 31.94 max batch 41
+neojac n 100 ns per append 55.4
+neojac n 1000 ns per append 68.7
+neojac n 10000 ns per append 174.6
+neojac n 50000 ns per append 1264.0
+neojac n 100000 ns per append 2355.8
+neojac n 200000 ns per append 4702.8
+neojac n 400000 ns per append 12677.0
+cpython n 100 ns per append 62.3
+cpython n 1000 ns per append 61.9
+cpython n 10000 ns per append 64.1
+cpython n 50000 ns per append 63.2
+cpython n 100000 ns per append 63.4
+cpython n 200000 ns per append 64.3
+cpython n 400000 ns per append 65.8

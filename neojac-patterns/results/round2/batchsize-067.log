@@ -1,0 +1,9 @@
+D4 build rc=0 9s
+D4W build rc=0 8s
+D4 rep 1 
+D4W rep 1 
+D4 rep 2 
+D4W rep 2 
+D4 rep 3 
+D4W rep 3 
+BATCHSIZE-DONE

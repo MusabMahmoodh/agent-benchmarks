@@ -1,0 +1,20 @@
+base empty: ping 0.8 ms, 28 MB
+base after add(30000): ping 348.6 ms, 100 MB
+base restarted: ping 0.6 ms, 28 MB
+base after one total(): ping 291.5 ms, 114 MB
+base 30 s later: ping 293.4 ms, 114 MB
+head empty: ping 0.7 ms, 28 MB
+head after add(30000): ping 158.5 ms, 112 MB
+head restarted: ping 0.6 ms, 28 MB
+head after one total(): ping 118.8 ms, 122 MB
+head 30 s later: ping 104.0 ms, 122 MB
+base empty: ping 0.6 ms, 27 MB
+base after add(30000): ping 339.6 ms, 99 MB
+base restarted: ping 0.6 ms, 28 MB
+base after one total(): ping 291.2 ms, 114 MB
+base 30 s later: ping 294.3 ms, 114 MB
+head empty: ping 0.5 ms, 27 MB
+head after add(30000): ping 158.1 ms, 111 MB
+head restarted: ping 0.7 ms, 28 MB
+head after one total(): ping 104.8 ms, 122 MB
+head 30 s later: ping 109.6 ms, 122 MB

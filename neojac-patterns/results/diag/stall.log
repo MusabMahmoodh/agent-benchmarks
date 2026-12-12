@@ -1,0 +1,28 @@
+S0 rep 1 {"ok":21147,"refused":0,"err":0,"seconds":15.06,"rps":1404.4,"p50":42.65,"p99":144.53,"max":286.82,"avg_bytes":26}
+S0 rep 2 {"ok":24127,"refused":0,"err":0,"seconds":15.05,"rps":1603.3,"p50":35.9,"p99":123.82,"max":276.75,"avg_bytes":26}
+S0 rep 3 {"ok":21457,"refused":0,"err":0,"seconds":15.05,"rps":1426.1,"p50":38.58,"p99":250.29,"max":270.1,"avg_bytes":26}
+  stalled pid 8251 cpu ticks [68, 67]: threads by syscall number {'202': 5, '230': 1}
+  stalled pid 8252 cpu ticks [68, 67]: threads by syscall number {'202': 4, '230': 1}
+T60 rep 1 {"ok":1725,"refused":0,"err":4,"seconds":121.34,"rps":14.2,"p50":40.87,"p99":120218.66,"max":120237.02,"avg_bytes":26}
+  stalled pid 8280 cpu ticks [202, 227]: threads by syscall number {'270': 1, '202': 5}
+  stalled pid 8281 cpu ticks [202, 227]: threads by syscall number {'202': 4, '230': 1}
+T60 rep 2 {"ok":6070,"refused":0,"err":1,"seconds":65.9,"rps":92.1,"p50":39.84,"p99":60146.32,"max":60276.82,"avg_bytes":26}
+  stalled pid 8310 cpu ticks [198, 207]: threads by syscall number {'202': 6, '230': 1}
+  stalled pid 8311 cpu ticks [198, 207]: threads by syscall number {'202': 5, '230': 1, 'running': 1}
+T60 rep 3 {"ok":4555,"refused":0,"err":4,"seconds":64.16,"rps":71,"p50":43.89,"p99":60123.88,"max":60198.4,"avg_bytes":26}
+  stalled pid 8342 cpu ticks [170, 183]: threads by syscall number {'202': 4, '230': 1}
+  stalled pid 8343 cpu ticks [170, 183]: threads by syscall number {'202': 5, '230': 1}
+T5 rep 1 {"ok":8920,"refused":0,"err":3,"seconds":16.62,"rps":536.8,"p50":41.09,"p99":5048.21,"max":5163.66,"avg_bytes":26}
+  stalled pid 8371 cpu ticks [8, 9]: threads by syscall number {'202': 3, '230': 1}
+  stalled pid 8372 cpu ticks [8, 9]: threads by syscall number {'202': 4, '230': 1}
+T5 rep 2 {"ok":15897,"refused":0,"err":1,"seconds":15.06,"rps":1055.9,"p50":35.34,"p99":257.72,"max":5064.14,"avg_bytes":26}
+  stalled pid 8400 cpu ticks [220, 221]: threads by syscall number {'202': 4, '230': 1}
+  stalled pid 8401 cpu ticks [220, 221]: threads by syscall number {'202': 4, '230': 1}
+T5 rep 3 {"ok":8886,"refused":0,"err":3,"seconds":16.76,"rps":530.1,"p50":29.05,"p99":5070.78,"max":5192.17,"avg_bytes":26}
+T2 rep 1 {"ok":23987,"refused":0,"err":0,"seconds":15.04,"rps":1594.5,"p50":35.13,"p99":261.78,"max":280.09,"avg_bytes":26}
+  stalled pid 8457 cpu ticks [143, 142]: threads by syscall number {'202': 7, '230': 1}
+  stalled pid 8458 cpu ticks [143, 142]: threads by syscall number {'202': 5, '230': 1}
+T2 rep 2 {"ok":11214,"refused":0,"err":7,"seconds":15.05,"rps":745.3,"p50":38.08,"p99":2048.39,"max":6066.41,"avg_bytes":26}
+  stalled pid 8490 cpu ticks [7, 7]: threads by syscall number {'202': 3, '230': 1}
+  stalled pid 8491 cpu ticks [7, 7]: threads by syscall number {'202': 3, '230': 1}
+T2 rep 3 {"ok":17674,"refused":0,"err":3,"seconds":15.06,"rps":1173.3,"p50":40.15,"p99":89.64,"max":4039.38,"avg_bytes":26}

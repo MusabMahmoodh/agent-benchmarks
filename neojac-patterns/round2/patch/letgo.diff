@@ -1,0 +1,368 @@
+diff -ru a/stdjac/graph.jac b/stdjac/graph.jac
+--- a/stdjac/graph.jac
++++ b/stdjac/graph.jac
+@@ -1,5 +1,6 @@
+ import json;
+-import from jaclang.comptime { holds }
++import os;
++import from jaclang.comptime { holds, fields, kind, get_field, type_args, Kind }
+ import from common.contract { DataError, Host }
+ import from store.contract { Changed, Row, Store, StoreConflict, Writing }
+ 
+@@ -38,6 +39,8 @@
+         data: Callable[[Node], dict[str, any]],
+         make: Callable[[dict[str, any]], Node],
+         fill: Callable[[Node, dict[str, any]], None],
++        glance: Callable[[Node], list[any] | None],
++        same: Callable[[Node, list[any]], bool],
+         files: Callable[[dict[str, any]], list[str]] | None = None;
+ }
+ 
+@@ -49,11 +52,16 @@
+         connect: Callable[[Node, Node, dict[str, any]], any],
+         fill: Callable[[any, dict[str, any]], None],
+         fits: Callable[[dict[str, any]], None],
++        glance: Callable[[any], list[any] | None],
++        same: Callable[[any, list[any]], bool],
+         files: Callable[[dict[str, any]], list[str]] | None = None;
+ }
+ 
+ glob _node_types: list[NodeType] = [],
+      _edge_types: list[EdgeType] = [];
++comptime def plain(t: any) -> bool;
++def glance_of[T](v: T) -> list[any] | None;
++def same_as[T](v: T, was: list[any]) -> bool;
+ def:pub keep_node[N](name: str) -> bool;
+ def:pub keep_edge[E](name: str) -> bool;
+ 
+@@ -91,6 +99,8 @@
+      _nodes: dict[str, Node] = {},
+      _edges: dict[str, any] = {},
+      _kept: dict[str, str] = {},
++     _glances: dict[str, list[any]] = {},
++     _near: dict[str, bool] = {},
+      _versions: dict[str, int] = {},
+      _ends: dict[str, tuple[str, str]] = {},
+      _edges_at: dict[str, dict[str, bool]] = {},
+@@ -181,6 +191,7 @@
+ def node_text(n: Node, nid: str) -> str;
+ def root_ids -> dict[str, bool];
+ def write_changes;
++def let_go;
+ def note_shape(w: Writing, kind: str);
+ def fields_changed(nid: str) -> bool;
+ def edge_changed(eid: str, seen_at: dict[str, dict[str, bool]]) -> bool;
+@@ -189,6 +200,11 @@
+ def node_changed(nid: str) -> bool;
+ def take_in;
+ def adopt_shared;
++def node_glance(n: Node) -> list[any] | None;
++def edge_glance(link: any) -> list[any] | None;
++def node_still(n: Node, nid: str) -> bool;
++def edge_still(link: any, eid: str) -> bool;
++def holds_all(n: Node, were: dict[str, bool]) -> bool;
+ def node_differs(n: Node, nid: str) -> bool;
+ def edge_differs(link: any, eid: str) -> bool;
+ def unwritten -> bool;
+diff -ru a/stdjac/impl/graph.impl.jac b/stdjac/impl/graph.impl.jac
+--- a/stdjac/impl/graph.impl.jac
++++ b/stdjac/impl/graph.impl.jac
+@@ -2,6 +2,43 @@
+     return f"an unknown type: {self.name}";
+ }
+ 
++impl plain(t: any) -> bool {
++    for f in fields(t) {
++        k = kind(f.type);
++        if k != Kind.STR and k != Kind.INT and k != Kind.BOOL {
++            return False;
++        }
++    }
++    return True;
++}
++
++impl glance_of[T](v: T) -> list[any] | None {
++    comptime if plain(T) {
++        out: list[any] = [];
++        comptime for f in fields(T) {
++            out.append(get_field(v, f.name));
++        }
++        return out;
++    } else {
++        return None;
++    }
++}
++
++impl same_as[T](v: T, was: list[any]) -> bool {
++    comptime if plain(T) {
++        i = 0;
++        comptime for f in fields(T) {
++            if get_field(v, f.name) != was[i] {
++                return False;
++            }
++            i += 1;
++        }
++        return True;
++    } else {
++        return False;
++    }
++}
++
+ impl keep_node[N](name: str) -> bool {
+     kept = NodeType(
+         name=name,
+@@ -14,6 +51,8 @@
+         },
+         make=lambda (d: dict[str, any]) -> Node { return decode_object[N](d); },
+         fill=lambda (n: Node, d: dict[str, any]) { fill_object[N](n as N, d) },
++        glance=lambda (n: Node) -> list[any] | None { return glance_of[N](n as N); },
++        same=lambda (n: Node, was: list[any]) -> bool { return same_as[N](n as N, was); },
+     );
+     comptime if holds(N, File) {
+         holds_files();
+@@ -42,6 +81,8 @@
+         },
+         fill=lambda (e: any, d: dict[str, any]) { fill_object[E](e as E, d) },
+         fits=lambda (d: dict[str, any]) { checked = decode_object[E](d); },
++        glance=lambda (e: any) -> list[any] | None { return glance_of[E](e as E); },
++        same=lambda (e: any, was: list[any]) -> bool { return same_as[E](e as E, was); },
+     );
+     comptime if holds(E, File) {
+         holds_files();
+@@ -183,7 +224,11 @@
+ }
+ 
+ impl grant(n: Node, level: AccessLevel = AccessLevel.READ) {
+-    _grants[jid(n)] = level.value;
++    nid = jid(n);
++    _grants[nid] = level.value;
++    if nid in _glances {
++        del _glances[nid];
++    }
+ }
+ 
+ impl keeper -> tuple[dyn Store, dyn Codec] {
+@@ -216,6 +261,7 @@
+         raise unmade(r, "which no jid names");
+     }
+     _nodes[r.id] = n;
++    _near[r.id] = True;
+     _kept[r.id] = r.data;
+     _versions[r.id] = r.version;
+     if "__grant" in data {
+@@ -267,6 +313,9 @@
+     if id in _kept {
+         del _kept[id];
+     }
++    if id in _glances {
++        del _glances[id];
++    }
+     if id in _versions {
+         del _versions[id];
+     }
+@@ -659,6 +708,9 @@
+         if _epoch == f.epoch {
+             try {
+                 write_changes();
++                if len(_running) == 1 and not _settling {
++                    let_go();
++                }
+             } except StoreConflict as e {
+                 refuse(e.ids);
+             } except Exception {
+@@ -945,6 +997,9 @@
+     gone: dict[str, bool] = {};
+     asked: list[str] = [i for i in _removed if i in _nodes];
+     for (nid, were) in _edges_at.items() {
++        if holds_all(_nodes[nid], were) {
++            continue;
++        }
+         now = edges_here(_nodes[nid]);
+         for eid in were {
+             if eid not in now and eid not in gone {
+@@ -997,20 +1052,47 @@
+             continue;
+         }
+         seen[nid] = True;
+-        text = node_text(n, nid);
+-        if _kept.get(nid) != text {
+-            kind = c.node_type(n);
+-            w.rows.append(
+-                Row(id=nid, kind="n", type_name=kind, data=text, version=_versions.get(nid, 0))
+-            );
+-            fresh_nodes[nid] = n;
+-            note_shape(w, kind);
++        if not node_still(n, nid) {
++            glance = node_glance(n);
++            text = node_text(n, nid);
++            if _kept.get(nid) == text {
++                if glance is not None {
++                    _glances[nid] = glance;
++                }
++            } else {
++                if nid in _glances {
++                    del _glances[nid];
++                }
++                kind = c.node_type(n);
++                w.rows.append(
++                    Row(
++                        id=nid,
++                        kind="n",
++                        type_name=kind,
++                        data=text,
++                        version=_versions.get(nid, 0),
++                    ),
++                );
++                fresh_nodes[nid] = n;
++                note_shape(w, kind);
++            }
+         }
+         for e in rt_edges_held(n, False) {
+             eid = jid(e);
++            if edge_still(e, eid) {
++                continue;
++            }
+             dst = rt_edge_dst(e);
++            glance = edge_glance(e);
+             etext = json.dumps(c.edge_data(e));
+-            if _kept.get(eid) != etext {
++            if _kept.get(eid) == etext {
++                if glance is not None {
++                    _glances[eid] = glance;
++                }
++            } else {
++                if eid in _glances {
++                    del _glances[eid];
++                }
+                 kind = c.edge_type(e);
+                 w.rows.append(
+                     Row(
+@@ -1065,6 +1147,7 @@
+         _versions[r.id] = r.version + 1;
+         if r.kind == "n" {
+             _nodes[r.id] = fresh_nodes[r.id];
++            _near[r.id] = True;
+         }
+     }
+     for nid in fresh_nodes {
+@@ -1098,6 +1181,40 @@
+     }
+ }
+ 
++impl let_go {
++    kind = os.environ.get("JAC_TRIAL_LETGO", "");
++    if kind == "" {
++        return;
++    }
++    (_s, c) = keeper();
++    for nid in list(_near.keys()) {
++        if nid not in _nodes {
++            continue;
++        }
++        n = _nodes[nid];
++        if c.node_type(n) != kind {
++            continue;
++        }
++        for into in [False, True] {
++            for e in rt_edges_held(n, into) {
++                eid = jid(e);
++                for end in _ends[eid] {
++                    if end != nid and end in _nodes {
++                        rt_await_edges(_nodes[end]);
++                        if end in _edges_at {
++                            del _edges_at[end];
++                        }
++                    }
++                }
++                rt_drop_held_edge(e);
++                forget(eid);
++            }
++        }
++        forget(nid);
++    }
++    _near.clear();
++}
++
+ impl note_shape(w: Writing, kind: str) {
+     (_s, c) = keeper();
+     shape = c.shape(kind);
+@@ -1278,7 +1395,69 @@
+     }
+ }
+ 
++impl node_glance(n: Node) -> list[any] | None {
++    for t in _node_types {
++        if t.holds(n) {
++            return t.glance(n);
++        }
++    }
++    return [];
++}
++
++impl edge_glance(link: any) -> list[any] | None {
++    for t in _edge_types {
++        if t.holds(link) {
++            return t.glance(link);
++        }
++    }
++    return [];
++}
++
++impl node_still(n: Node, nid: str) -> bool {
++    was = _glances.get(nid);
++    if was is None {
++        return False;
++    }
++    for t in _node_types {
++        if t.holds(n) {
++            return t.same(n, was);
++        }
++    }
++    return True;
++}
++
++impl edge_still(link: any, eid: str) -> bool {
++    was = _glances.get(eid);
++    if was is None {
++        return False;
++    }
++    for t in _edge_types {
++        if t.holds(link) {
++            return t.same(link, was);
++        }
++    }
++    return True;
++}
++
++impl holds_all(n: Node, were: dict[str, bool]) -> bool {
++    found = 0;
++    for e in rt_edges_held(n, False) {
++        if rt_edge_dst(e) is not n and jid(e) in were {
++            found += 1;
++        }
++    }
++    for e in rt_edges_held(n, True) {
++        if jid(e) in were {
++            found += 1;
++        }
++    }
++    return found == len(were);
++}
++
+ impl node_differs(n: Node, nid: str) -> bool {
++    if node_still(n, nid) {
++        return False;
++    }
+     try {
+         return node_text(n, nid) != _kept[nid];
+     } except EncodeError {
+@@ -1287,6 +1466,9 @@
+ }
+ 
+ impl edge_differs(link: any, eid: str) -> bool {
++    if edge_still(link, eid) {
++        return False;
++    }
+     (_s, c) = keeper();
+     try {
+         return json.dumps(c.edge_data(link)) != _kept[eid];
